@@ -1,0 +1,17 @@
+# Day 1-2 底层底座仅依赖 Pillow（其余全为原生 Win32 ctypes）
+Pillow>=10.0.0
+
+# 可选高速 DXGI 抓屏（不装则自动无缝回退到原生 Win32 GDI BitBlt）
+bettercam>=1.0.0
+
+# Day 3 感知层（独立进程 UIA + 模块化 WinRT OCR）
+uiautomation>=2.0.20
+winrt-runtime>=2.3.0
+winrt-Windows.Foundation>=2.3.0
+winrt-Windows.Foundation.Collections>=2.3.0
+winrt-Windows.Graphics.Imaging>=2.3.0
+winrt-Windows.Media.Ocr>=2.3.0
+winrt-Windows.Storage.Streams>=2.3.0
+
+# Day 4-5 极简桌面客户端（迷你悬浮条 + 透明隐身 HUD）
+PySide6>=6.7.0
