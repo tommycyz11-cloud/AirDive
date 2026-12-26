@@ -2,7 +2,7 @@
 Pillow>=10.0.0
 
 # 可选高速 DXGI 抓屏（不装则自动无缝回退到原生 Win32 GDI BitBlt）
-bettercam>=1.0.0
+# bettercam>=1.0.0
 
 # Day 3 感知层（独立进程 UIA + 模块化 WinRT OCR）
 uiautomation>=2.0.20
@@ -13,5 +13,12 @@ winrt-Windows.Graphics.Imaging>=2.3.0
 winrt-Windows.Media.Ocr>=2.3.0
 winrt-Windows.Storage.Streams>=2.3.0
 
-# Day 4-5 极简桌面客户端（迷你悬浮条 + 透明隐身 HUD）
-PySide6>=6.7.0
+# Day 4-5 极简桌面客户端（悬浮光体球 + 透明隐身 HUD，精简版避开 132MB WebEngine）
+PySide6-Essentials>=6.7.0
+
+# v3.0 实时语音对话与自然神经语音播报（本地高准 VAD / Gemini Live 双引擎）
+sounddevice>=0.5.0
+numpy>=1.26.0
+edge-tts>=7.0.0
+miniaudio>=1.60
+websockets>=12.0

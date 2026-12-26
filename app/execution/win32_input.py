@@ -13,9 +13,10 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+import math
 import time
 from dataclasses import dataclass
-from typing import Iterable, Optional, Tuple
+from typing import AbstractSet, Callable, Iterable, Optional, Tuple
 
 from app.core.dpi import enable_per_monitor_dpi_v2, physical_to_normalized_virtual
 
@@ -46,15 +47,22 @@ KEYEVENTF_UNICODE = 0x0004
 
 GA_ROOT = 2
 SW_RESTORE = 9
+GWL_STYLE = -16
+GWL_EXSTYLE = -20
+WS_POPUP = 0x80000000
+WS_CAPTION = 0x00C00000
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_NOACTIVATE = 0x08000000
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 TOKEN_QUERY = 0x0008
 TokenIntegrityLevel = 25
 SECURITY_MANDATORY_HIGH_RID = 0x00003000
 
-# 常用虚拟键码
+# 常用虚拟键码（覆盖修饰键、导航键、功能键、全量 OEM 符号/缩放键、数字小键盘、媒体与浏览器热键及常见 LLM 别名）
 VK_MAP = {
     "ctrl": 0x11,
+    "control": 0x11,
     "lctrl": 0xA2,
     "rctrl": 0xA3,
     "shift": 0x10,
@@ -66,26 +74,158 @@ VK_MAP = {
     "win": 0x5B,
     "lwin": 0x5B,
     "rwin": 0x5C,
+    "windows": 0x5B,
+    "cmd": 0x5B,
+    "meta": 0x5B,
+    "super": 0x5B,
     "enter": 0x0D,
     "return": 0x0D,
     "esc": 0x1B,
     "escape": 0x1B,
     "tab": 0x09,
     "space": 0x20,
+    "spacebar": 0x20,
+    " ": 0x20,
     "backspace": 0x08,
+    "bs": 0x08,
     "delete": 0x2E,
+    "del": 0x2E,
     "insert": 0x2D,
+    "ins": 0x2D,
     "home": 0x24,
     "end": 0x23,
     "pageup": 0x21,
+    "page_up": 0x21,
+    "pgup": 0x21,
     "pagedown": 0x22,
+    "page_down": 0x22,
+    "pgdn": 0x22,
     "up": 0x26,
+    "arrow_up": 0x26,
+    "arrowup": 0x26,
     "down": 0x28,
+    "arrow_down": 0x28,
+    "arrowdown": 0x28,
     "left": 0x25,
+    "arrow_left": 0x25,
+    "arrowleft": 0x25,
     "right": 0x27,
+    "arrow_right": 0x27,
+    "arrowright": 0x27,
+    "prtsc": 0x2C,
+    "printscreen": 0x2C,
+    "print_screen": 0x2C,
+    "snapshot": 0x2C,
+    "capslock": 0x14,
+    "caps_lock": 0x14,
+    "numlock": 0x90,
+    "num_lock": 0x90,
+    "scrolllock": 0x91,
+    "scroll_lock": 0x91,
+    "pause": 0x13,
+    "apps": 0x5D,
+    "menu": 0x5D,
+    "context_menu": 0x5D,
+    # OEM 符号与缩放键（Chrome/Edge/Office/VSCode 通用：Ctrl+0xBB 放大、Ctrl+0xBD 缩小、Ctrl+0 重置）
+    "+": 0xBB,
+    "=": 0xBB,
+    "plus": 0xBB,
+    "equal": 0xBB,
+    "equals": 0xBB,
+    "oem_plus": 0xBB,
+    "-": 0xBD,
+    "_": 0xBD,
+    "minus": 0xBD,
+    "dash": 0xBD,
+    "hyphen": 0xBD,
+    "oem_minus": 0xBD,
+    ",": 0xBC,
+    "<": 0xBC,
+    "comma": 0xBC,
+    ".": 0xBE,
+    ">": 0xBE,
+    "period": 0xBE,
+    "dot": 0xBE,
+    "/": 0xBF,
+    "?": 0xBF,
+    "slash": 0xBF,
+    ";": 0xBA,
+    ":": 0xBA,
+    "semicolon": 0xBA,
+    "'": 0xDE,
+    '"': 0xDE,
+    "quote": 0xDE,
+    "apostrophe": 0xDE,
+    "[": 0xDB,
+    "{": 0xDB,
+    "lbracket": 0xDB,
+    "bracketleft": 0xDB,
+    "]": 0xDD,
+    "}": 0xDD,
+    "rbracket": 0xDD,
+    "bracketright": 0xDD,
+    "\\": 0xDC,
+    "|": 0xDC,
+    "backslash": 0xDC,
+    "`": 0xC0,
+    "~": 0xC0,
+    "grave": 0xC0,
+    "backtick": 0xC0,
+    "tilde": 0xC0,
+    # 小键盘运算与数字键
+    "add": 0x6B,
+    "numpad_add": 0x6B,
+    "numpad+": 0x6B,
+    "kp_add": 0x6B,
+    "subtract": 0x6D,
+    "numpad_sub": 0x6D,
+    "numpad-": 0x6D,
+    "kp_subtract": 0x6D,
+    "multiply": 0x6A,
+    "*": 0x6A,
+    "numpad*": 0x6A,
+    "divide": 0x6F,
+    "numpad/": 0x6F,
+    "decimal": 0x6E,
+    # 系统媒体与浏览器快捷功能键
+    "volume_mute": 0xAD,
+    "mute": 0xAD,
+    "volume_down": 0xAE,
+    "volume_up": 0xAF,
+    "media_next": 0xB0,
+    "next_track": 0xB0,
+    "media_prev": 0xB1,
+    "prev_track": 0xB1,
+    "media_stop": 0xB2,
+    "media_play_pause": 0xB3,
+    "play_pause": 0xB3,
+    "browser_back": 0xA6,
+    "browser_forward": 0xA7,
+    "browser_refresh": 0xA8,
 }
-for _i in range(1, 13):
+for _i in range(1, 25):
     VK_MAP[f"f{_i}"] = 0x6F + _i
+for _d in range(10):
+    VK_MAP[f"numpad{_d}"] = 0x60 + _d
+    VK_MAP[f"numpad_{_d}"] = 0x60 + _d
+
+# Windows 导航/编辑扩展键：必须带 KEYEVENTF_EXTENDEDKEY，否则 Chrome/Electron 会忽略 Home/End/方向键
+EXTENDED_VKS = {
+    0x21,  # PageUp
+    0x22,  # PageDown
+    0x23,  # End
+    0x24,  # Home
+    0x25,  # Left
+    0x26,  # Up
+    0x27,  # Right
+    0x28,  # Down
+    0x2D,  # Insert
+    0x2E,  # Delete
+    0x5B,  # LWin
+    0x5C,  # RWin
+    0xA3,  # RCtrl
+    0xA5,  # RAlt
+}
 
 
 ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
@@ -175,6 +315,37 @@ user32.IsIconic.argtypes = [wintypes.HWND]
 user32.IsIconic.restype = wintypes.BOOL
 user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
 user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetClassNameW.restype = ctypes.c_int
+user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.GetWindowLongW.restype = wintypes.LONG
+user32.IsWindow.argtypes = [wintypes.HWND]
+user32.IsWindow.restype = wintypes.BOOL
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.IsWindowVisible.restype = wintypes.BOOL
+user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+user32.GetAsyncKeyState.restype = ctypes.c_short
+WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+user32.EnumWindows.restype = wintypes.BOOL
+
+SHELL_DESKTOP_CLASSES = {"progman", "workerw", "shell_traywnd", "shell_secondarytraywnd"}
+POPUP_MENU_CLASSES = {
+    "#32768",
+    "xaml_windowedpopupclass",
+    "popuphost",
+    "dropdowngrid",
+    "combolbox",
+    "tooltips_class32",
+    "net ui tool window",
+    "mso_commandbar_popup",
+}
+CONTEXT_MENU_CLASSES = {
+    "#32768",
+    "xaml_windowedpopupclass",
+    "popuphost",
+    "mso_commandbar_popup",
+}
 
 kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
 kernel32.OpenProcess.restype = wintypes.HANDLE
@@ -312,13 +483,13 @@ def activate_window(hwnd: int, wait_ms: int = 80) -> bool:
     """安全将目标窗口提到前台（先还原最小化，再置顶并校验）。"""
     if not hwnd:
         return False
-    if int(user32.GetForegroundWindow()) == hwnd:
+    if int(user32.GetForegroundWindow() or 0) == hwnd:
         return True
     if user32.IsIconic(hwnd):
         user32.ShowWindow(hwnd, SW_RESTORE)
     user32.SetForegroundWindow(hwnd)
     time.sleep(wait_ms / 1000.0)
-    return int(user32.GetForegroundWindow()) == hwnd
+    return int(user32.GetForegroundWindow() or 0) == hwnd
 
 
 def move_mouse(x: int, y: int) -> ActionResult:
@@ -345,39 +516,221 @@ def move_mouse(x: int, y: int) -> ActionResult:
     return ActionResult(True, "DISPATCHED", actual_pos=actual)
 
 
+def _get_window_class_name(hwnd: int) -> str:
+    if not hwnd:
+        return ""
+    buf = ctypes.create_unicode_buffer(128)
+    user32.GetClassNameW(hwnd, buf, 128)
+    return buf.value.strip().lower()
+
+
+def get_foreground_hwnd() -> int:
+    return int(user32.GetForegroundWindow() or 0)
+
+
+def get_window_pid(hwnd: int) -> int:
+    if not hwnd:
+        return 0
+    pid = wintypes.DWORD(0)
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return int(pid.value)
+
+
+def is_shell_surface_window(hwnd: int) -> bool:
+    return _get_window_class_name(hwnd) in SHELL_DESKTOP_CLASSES
+
+
+def is_popup_or_menu_window(hwnd: int, cls_name: Optional[str] = None) -> bool:
+    """判断窗口是否属于右键菜单、子菜单、下拉框、气泡提示或无激活浮窗。
+
+    铁律：绝不能对菜单/子菜单调用 SetForegroundWindow，否则父菜单收到 WM_ACTIVATE(WA_INACTIVE)
+    / WM_CANCELMODE 会在鼠标点击到达前瞬间自动关闭整个菜单树！
+    """
+    cls = (cls_name if cls_name is not None else _get_window_class_name(hwnd)).strip().lower()
+    if cls in POPUP_MENU_CLASSES or any(k in cls for k in ("popup", "menu", "dropdown", "tooltip", "flyout")):
+        return True
+    if not hwnd:
+        return False
+    style = int(user32.GetWindowLongW(hwnd, GWL_STYLE)) & 0xFFFFFFFF
+    exstyle = int(user32.GetWindowLongW(hwnd, GWL_EXSTYLE)) & 0xFFFFFFFF
+    if exstyle & (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW):
+        return True
+    if (style & WS_POPUP) and not (style & WS_CAPTION):
+        return True
+    return False
+
+
+def is_normal_app_window(hwnd: int) -> bool:
+    """是否为可安全恢复焦点的常规外部应用主窗口（非桌面/任务栏、非菜单浮窗、未最小化）。"""
+    if not hwnd or not user32.IsWindow(hwnd) or not user32.IsWindowVisible(hwnd):
+        return False
+    if user32.IsIconic(hwnd):
+        return False
+    cls = _get_window_class_name(hwnd)
+    if cls in SHELL_DESKTOP_CLASSES:
+        return False
+    if is_popup_or_menu_window(hwnd, cls):
+        return False
+    return True
+
+
+def has_open_popup_menu(exclude_pid: int = 0) -> bool:
+    """检测当前桌面是否存在打开的右键菜单/级联子菜单（避免恢复焦点时误关用户已打开的右键菜单）。"""
+    found = False
+
+    def _cb(hwnd: int, _lparam: int) -> bool:
+        nonlocal found
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        if exclude_pid and get_window_pid(hwnd) == exclude_pid:
+            return True
+        cls = _get_window_class_name(hwnd)
+        if cls in CONTEXT_MENU_CLASSES:
+            found = True
+            return False
+        return True
+
+    user32.EnumWindows(WNDENUMPROC(_cb), 0)
+    return found
+
+
+def smooth_move_mouse(
+    x: int,
+    y: int,
+    *,
+    on_cursor_frame: Optional[Callable[[int, int], None]] = None,
+    should_abort: Optional[Callable[[], bool]] = None,
+    max_duration_ms: int = 155,
+) -> ActionResult:
+    """快速平滑缓动移动光标（无瞬移感，且全步携带 SKYDIVE_EXTRA_MAGIC 魔数，人类一碰真实鼠标立刻让权中止）。"""
+    enable_per_monitor_dpi_v2()
+    sx, sy = get_cursor_pos()
+    dist = math.hypot(x - sx, y - sy)
+    if dist <= 12.0:
+        res = move_mouse(x, y)
+        if on_cursor_frame:
+            try:
+                on_cursor_frame(x, y)
+            except Exception:
+                pass
+        return res
+
+    dur_ms = min(max_duration_ms, max(80, int(62 + dist * 0.075)))
+    steps = max(7, min(14, int(dur_ms / 11)))
+    step_sleep = (dur_ms / 1000.0) / float(steps)
+
+    if on_cursor_frame:
+        try:
+            on_cursor_frame(sx, sy)
+        except Exception:
+            pass
+
+    last_res = ActionResult(True, "DISPATCHED", actual_pos=(sx, sy))
+    for i in range(1, steps + 1):
+        if should_abort and should_abort():
+            return ActionResult(False, "ABORTED_YIELD", "human mouse takeover during smooth move", get_cursor_pos())
+        t = i / float(steps)
+        # Cubic ease-out：起手快、落点精准柔和
+        ease = 1.0 - (1.0 - t) ** 3
+        cx = round(sx + (x - sx) * ease)
+        cy = round(sy + (y - sy) * ease)
+        last_res = move_mouse(cx, cy)
+        if not last_res.ok:
+            return last_res
+        if on_cursor_frame:
+            try:
+                on_cursor_frame(cx, cy)
+            except Exception:
+                pass
+        if i < steps:
+            time.sleep(step_sleep)
+    return last_res
+
+
 def click(
     x: int,
     y: int,
     button: str = "left",
     clicks: int = 1,
     expected_root_hwnd: Optional[int] = None,
+    allowed_visible_hwnds: Optional[AbstractSet[int]] = None,
     ensure_foreground: bool = True,
+    smooth_move: bool = True,
+    on_cursor_frame: Optional[Callable[[int, int], None]] = None,
+    on_cursor_action: Optional[Callable[[str, int, int], None]] = None,
+    should_abort: Optional[Callable[[], bool]] = None,
 ) -> ActionResult:
-    """带遮挡校验、UIPI 预判与前台激活校验的精准点击。"""
+    """带精准遮挡校验、UIPI 预判、平滑 AI 光标移动与前台激活校验的点击。
+
+    重要细节：点击右键级联子菜单时自动采用直达移动，避免中途划过其他父菜单项误关子菜单；
+    常规界面全部采用 80~155ms 快速平滑缓动移动，绝不突兀瞬移。
+    """
     enable_per_monitor_dpi_v2()
     root_at_point = get_root_window_at(x, y)
+    cls_at_point = _get_window_class_name(root_at_point)
+    is_shell_surface = cls_at_point in SHELL_DESKTOP_CLASSES
+    is_popup_menu = is_popup_or_menu_window(root_at_point, cls_at_point)
 
-    if expected_root_hwnd is not None and root_at_point != expected_root_hwnd:
+    if expected_root_hwnd is not None and not is_shell_surface and root_at_point != expected_root_hwnd:
         return ActionResult(
             False,
             "BLOCKED_OCCLUDED",
             f"Point ({x},{y}) occluded: expected root={expected_root_hwnd}, got={root_at_point}",
         )
 
-    if root_at_point and not _self_elevated() and is_window_elevated(root_at_point) is True:
+    if (
+        allowed_visible_hwnds is not None
+        and root_at_point
+        and not is_shell_surface
+        and not is_popup_menu
+        and len(allowed_visible_hwnds) > 0
+        and root_at_point not in allowed_visible_hwnds
+    ):
+        return ActionResult(
+            False,
+            "BLOCKED_OCCLUDED",
+            f"Unexpected new popup window {root_at_point} ({cls_at_point}) appeared over ({x},{y})",
+        )
+
+    if root_at_point and not is_shell_surface and not _self_elevated() and is_window_elevated(root_at_point) is True:
         return ActionResult(
             False,
             "BLOCKED_UIPI",
             f"Target window {root_at_point} is elevated (Admin); UIPI will drop input.",
         )
 
-    if ensure_foreground and root_at_point and int(user32.GetForegroundWindow()) != root_at_point:
-        activate_window(root_at_point, wait_ms=80)
+    if (
+        ensure_foreground
+        and root_at_point
+        and not is_shell_surface
+        and not is_popup_menu
+        and int(user32.GetForegroundWindow() or 0) != root_at_point
+    ):
+        activate_window(root_at_point, wait_ms=45)
 
-    mv = move_mouse(x, y)
+    if smooth_move and not is_popup_menu:
+        mv = smooth_move_mouse(x, y, on_cursor_frame=on_cursor_frame, should_abort=should_abort)
+    else:
+        mv = move_mouse(x, y)
+        if on_cursor_frame:
+            try:
+                on_cursor_frame(x, y)
+            except Exception:
+                pass
     if not mv.ok:
         return mv
-    time.sleep(0.03)
+    # Win11 WinUI3 XAML 弹出菜单（MenuFlyout）需要 ~65ms 悬停唤醒 PointerEntered 与 ~50ms 按下保持，
+    # 否则仅 15ms/18ms 极易被吞掉导致“红心点中却只关菜单”！
+    hover_dwell = 0.065 if is_popup_menu else 0.015
+    hold_sec = 0.050 if is_popup_menu else 0.018
+    time.sleep(hover_dwell)
+
+    if on_cursor_action:
+        act_kind = "right_click" if button == "right" else ("double_click" if clicks >= 2 else "click")
+        try:
+            on_cursor_action(act_kind, x, y)
+        except Exception:
+            pass
 
     if button == "right":
         down_flag, up_flag = MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP
@@ -398,22 +751,31 @@ def click(
         if _send_inputs([down]) != 1:
             release_all_modifiers()
             return ActionResult(False, "DEFINITE_FAIL", "SendInput(down) failed")
-        time.sleep(0.025)
+        time.sleep(hold_sec)
         if _send_inputs([up]) != 1:
             release_all_modifiers()
             return ActionResult(False, "DEFINITE_FAIL", "SendInput(up) failed")
         if idx < clicks - 1:
-            time.sleep(0.05)
+            time.sleep(0.04)
 
     return ActionResult(True, "DISPATCHED", actual_pos=get_cursor_pos())
 
 
-def drag(x1: int, y1: int, x2: int, y2: int, steps: int = 20, step_delay_ms: int = 12) -> ActionResult:
-    """平滑缓动插值拖拽（防半路脱手）。"""
-    mv = move_mouse(x1, y1)
+def drag(
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    steps: int = 18,
+    step_delay_ms: int = 10,
+    on_cursor_frame: Optional[Callable[[int, int], None]] = None,
+    should_abort: Optional[Callable[[], bool]] = None,
+) -> ActionResult:
+    """平滑缓动插值拖拽（含起手平滑到位与 AI 光标实时追踪，防半路脱手）。"""
+    mv = smooth_move_mouse(x1, y1, on_cursor_frame=on_cursor_frame, should_abort=should_abort)
     if not mv.ok:
         return mv
-    time.sleep(0.05)
+    time.sleep(0.04)
 
     down = INPUT(
         type=INPUT_MOUSE,
@@ -424,16 +786,22 @@ def drag(x1: int, y1: int, x2: int, y2: int, steps: int = 20, step_delay_ms: int
         return ActionResult(False, "DEFINITE_FAIL", "drag down failed")
 
     try:
-        time.sleep(0.08)
+        time.sleep(0.06)
         for i in range(1, max(1, steps) + 1):
+            if should_abort and should_abort():
+                break
             t = i / max(1, steps)
-            # Cubic ease-in-out
             ease = 3 * t * t - 2 * t * t * t
             cx = round(x1 + (x2 - x1) * ease)
             cy = round(y1 + (y2 - y1) * ease)
             move_mouse(cx, cy)
+            if on_cursor_frame:
+                try:
+                    on_cursor_frame(cx, cy)
+                except Exception:
+                    pass
             time.sleep(step_delay_ms / 1000.0)
-        time.sleep(0.10)
+        time.sleep(0.08)
     finally:
         up = INPUT(
             type=INPUT_MOUSE,
@@ -443,30 +811,83 @@ def drag(x1: int, y1: int, x2: int, y2: int, steps: int = 20, step_delay_ms: int
     return ActionResult(True, "DISPATCHED", actual_pos=get_cursor_pos())
 
 
-def scroll(x: int, y: int, delta: int) -> ActionResult:
-    """在目标坐标处发送鼠标滚轮事件（正数向上，负数向下，120 为一格）。"""
-    mv = move_mouse(x, y)
+def scroll(
+    x: int,
+    y: int,
+    delta: int,
+    on_cursor_frame: Optional[Callable[[int, int], None]] = None,
+    should_abort: Optional[Callable[[], bool]] = None,
+) -> ActionResult:
+    """在目标坐标处平滑移入并发送鼠标滚轮事件（正数向上，负数向下，120 为一格；大距离自动拆成平滑多格防丢帧）。"""
+    mv = smooth_move_mouse(x, y, on_cursor_frame=on_cursor_frame, should_abort=should_abort)
     if not mv.ok:
         return mv
     time.sleep(0.02)
-    inp = INPUT(
-        type=INPUT_MOUSE,
-        union=_INPUT_UNION(
-            mi=MOUSEINPUT(0, 0, ctypes.c_uint32(delta).value, MOUSEEVENTF_WHEEL, 0, SKYDIVE_EXTRA_MAGIC)
-        ),
-    )
-    if _send_inputs([inp]) != 1:
-        return ActionResult(False, "DEFINITE_FAIL", "scroll failed")
+    raw = int(delta)
+    if raw == 0:
+        return ActionResult(True, "DISPATCHED", actual_pos=get_cursor_pos())
+    # 兼容模型传小格数（如 -5 / +3）自动折算为 Win32 WHEEL_DELTA (120) 单位
+    if abs(raw) <= 20:
+        raw *= 120
+    sign = 1 if raw > 0 else -1
+    remaining = abs(raw)
+    chunk_size = 240
+    while remaining > 0:
+        step = min(chunk_size, remaining) * sign
+        inp = INPUT(
+            type=INPUT_MOUSE,
+            union=_INPUT_UNION(
+                mi=MOUSEINPUT(0, 0, ctypes.c_uint32(step).value, MOUSEEVENTF_WHEEL, 0, SKYDIVE_EXTRA_MAGIC)
+            ),
+        )
+        if _send_inputs([inp]) != 1:
+            return ActionResult(False, "DEFINITE_FAIL", "scroll failed")
+        remaining -= abs(step)
+        if remaining > 0:
+            time.sleep(0.03)
     return ActionResult(True, "DISPATCHED", actual_pos=get_cursor_pos())
 
 
-def hover(x: int, y: int, wait_ms: int = 350) -> Tuple[ActionResult, int]:
-    """悬停并读取光标句柄，作为辅助命中线索。"""
-    mv = move_mouse(x, y)
+def hover(
+    x: int,
+    y: int,
+    wait_ms: int = 350,
+    on_cursor_frame: Optional[Callable[[int, int], None]] = None,
+    should_abort: Optional[Callable[[], bool]] = None,
+) -> Tuple[ActionResult, int]:
+    """平滑悬停并读取光标句柄，作为辅助命中线索。"""
+    mv = smooth_move_mouse(x, y, on_cursor_frame=on_cursor_frame, should_abort=should_abort)
     if not mv.ok:
         return mv, 0
     time.sleep(wait_ms / 1000.0)
     return mv, get_cursor_handle()
+
+
+def _expand_hotkey_tokens(keys: Iterable[str]) -> list[str]:
+    """容错拆分模型偶尔写在一起的组合键字符串（如 ['ctrl++'] / ['Ctrl+Shift+S'] / ['Win + Up']），同时保护 '+'/'numpad+' 原字面量。"""
+    tokens: list[str] = []
+    for raw in keys:
+        if raw is None:
+            continue
+        s = str(raw).strip()
+        if not s:
+            continue
+        low = s.lower()
+        if low in VK_MAP or len(s) == 1:
+            tokens.append(s)
+            continue
+        if "+" in s:
+            # 处理类似 "ctrl++" / "ctrl + +" 的尾随加号
+            trailing_plus = s.endswith("++") or s.rstrip().endswith("+ +")
+            work = s[:-1] if trailing_plus else s
+            parts = [p.strip() for p in work.split("+") if p.strip()]
+            if trailing_plus:
+                parts.append("+")
+            if parts:
+                tokens.extend(parts)
+                continue
+        tokens.append(s)
+    return tokens
 
 
 def _resolve_vk(key: str) -> int:
@@ -481,14 +902,19 @@ def _resolve_vk(key: str) -> int:
 
 
 def hotkey(keys: Iterable[str]) -> ActionResult:
-    """严格成对按放组合键（finally 保证绝不卡住修饰键）。"""
-    vks = [_resolve_vk(k) for k in keys]
-    if not vks:
+    """严格成对按放组合键（含 KEYEVENTF_EXTENDEDKEY 导航扩展键支持，未知键优雅返回错误绝不崩溃，finally 保证绝不卡修饰键）。"""
+    tokens = _expand_hotkey_tokens(keys)
+    if not tokens:
         return ActionResult(False, "DEFINITE_FAIL", "empty hotkey")
+    try:
+        vks = [_resolve_vk(k) for k in tokens]
+    except ValueError as e:
+        return ActionResult(False, "DEFINITE_FAIL", f"INVALID_KEY: {e}")
     pressed: list[int] = []
     try:
         for vk in vks:
-            inp = INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=KEYBDINPUT(vk, 0, 0, 0, SKYDIVE_EXTRA_MAGIC)))
+            flags = KEYEVENTF_EXTENDEDKEY if vk in EXTENDED_VKS else 0
+            inp = INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=KEYBDINPUT(vk, 0, flags, 0, SKYDIVE_EXTRA_MAGIC)))
             if _send_inputs([inp]) != 1:
                 return ActionResult(False, "DEFINITE_FAIL", f"key down failed: {vk}")
             pressed.append(vk)
@@ -496,9 +922,10 @@ def hotkey(keys: Iterable[str]) -> ActionResult:
         time.sleep(0.025)
     finally:
         for vk in reversed(pressed):
+            flags = KEYEVENTF_KEYUP | (KEYEVENTF_EXTENDEDKEY if vk in EXTENDED_VKS else 0)
             inp = INPUT(
                 type=INPUT_KEYBOARD,
-                union=_INPUT_UNION(ki=KEYBDINPUT(vk, 0, KEYEVENTF_KEYUP, 0, SKYDIVE_EXTRA_MAGIC)),
+                union=_INPUT_UNION(ki=KEYBDINPUT(vk, 0, flags, 0, SKYDIVE_EXTRA_MAGIC)),
             )
             _send_inputs([inp])
             time.sleep(0.01)
@@ -528,17 +955,30 @@ def send_unicode_text(text: str, char_delay_ms: int = 8) -> ActionResult:
 
 
 def release_all_modifiers() -> None:
-    """急停/崩溃/退出兜底：强制复位所有修饰键与鼠标左右中键，彻底杜绝卡键。"""
+    """急停/崩溃/退出兜底：仅复位当前确实处于按下状态的修饰键与鼠标键。
+
+    关键修复：绝不对未按下的鼠标右键凭空发送 MOUSEEVENTF_RIGHTUP，
+    否则 Windows 会在任务结束时于光标处触发 WM_CONTEXTMENU 凭空弹出右键菜单！
+    """
     mod_vks = [0x10, 0xA0, 0xA1, 0x11, 0xA2, 0xA3, 0x12, 0xA4, 0xA5, 0x5B, 0x5C]
-    inputs = [
-        INPUT(
-            type=INPUT_KEYBOARD,
-            union=_INPUT_UNION(ki=KEYBDINPUT(vk, 0, KEYEVENTF_KEYUP, 0, SKYDIVE_EXTRA_MAGIC)),
-        )
-        for vk in mod_vks
-    ]
-    for flag in (MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_MIDDLEUP):
-        inputs.append(
-            INPUT(type=INPUT_MOUSE, union=_INPUT_UNION(mi=MOUSEINPUT(0, 0, 0, flag, 0, SKYDIVE_EXTRA_MAGIC)))
-        )
-    _send_inputs(inputs)
+    inputs: list[INPUT] = []
+    for vk in mod_vks:
+        if user32.GetAsyncKeyState(vk) & 0x8000:
+            flags = KEYEVENTF_KEYUP | (KEYEVENTF_EXTENDEDKEY if vk in EXTENDED_VKS else 0)
+            inputs.append(
+                INPUT(
+                    type=INPUT_KEYBOARD,
+                    union=_INPUT_UNION(ki=KEYBDINPUT(vk, 0, flags, 0, SKYDIVE_EXTRA_MAGIC)),
+                )
+            )
+    for vk, flag in (
+        (0x01, MOUSEEVENTF_LEFTUP),
+        (0x02, MOUSEEVENTF_RIGHTUP),
+        (0x04, MOUSEEVENTF_MIDDLEUP),
+    ):
+        if user32.GetAsyncKeyState(vk) & 0x8000:
+            inputs.append(
+                INPUT(type=INPUT_MOUSE, union=_INPUT_UNION(mi=MOUSEINPUT(0, 0, 0, flag, 0, SKYDIVE_EXTRA_MAGIC)))
+            )
+    if inputs:
+        _send_inputs(inputs)

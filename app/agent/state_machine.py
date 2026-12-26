@@ -59,11 +59,65 @@ class TaskStateMachine:
         self.executed_action_steps: int = 0
         self._high_risk_locks: Set[Tuple[str, str, str]] = set()
         self._recent_fingerprints: List[ActionFingerprint] = []
+        self._recent_turn_sigs: List[str] = []  # 轮次级微批指纹，抓出 [click,ctrl+a,type] 循环空转
+        self._cycle_window: List[str] = []  # 不随 CONFIRMED 清空的近 14 步跨状态行为窗，专抓 A->B->A->B 乒乓死循环！
         self._step_limit_ceiling: int = max_action_steps
 
-    def extend_step_limit(self, extra_steps: int = 15) -> None:
-        """用户点击“继续”后扩充本次任务步数上限。"""
+    def check_turn_cycle(self, turn_sig: str, max_repeat: int = 2) -> GuardCheckResult:
+        """检测跨轮次连招死循环（例如连续 2 轮完全相同的 3 步连招均无界面变化）。"""
+        if len(self._recent_turn_sigs) >= max_repeat:
+            if all(s == turn_sig for s in self._recent_turn_sigs[-max_repeat:]):
+                return GuardCheckResult(
+                    allowed=False,
+                    code="REPEATED_TURN_CYCLE",
+                    reason=f"检测到连续 {max_repeat} 轮重复相同连招 [{turn_sig}] 且无变化，强制打断换策略。",
+                )
+        return GuardCheckResult(allowed=True)
+
+    def check_pingpong_cycle(self, stable_sig: str) -> GuardCheckResult:
+        """跨 CONFIRMED 检测 2 步乒乓循环 (A->B->A->B->A) 与 3 步循环 (A->B->C->A->B->C)，根治连开连关错误软件！"""
+        w = self._cycle_window
+        # 1. 2 步乒乓循环：A, B, A, B 后又打算做 A
+        if len(w) >= 4 and w[-4] == stable_sig and w[-2] == stable_sig and w[-1] == w[-3] and w[-1] != stable_sig:
+            return GuardCheckResult(
+                allowed=False,
+                code="PINGPONG_CYCLE",
+                reason=f"检测到 2 步往返死循环（反复 [{stable_sig}] ↔ [{w[-1]}]），强制打断换路！",
+            )
+        # 2. 3 步循环：A, B, C, A, B, C 后又打算做 A
+        if (
+            len(w) >= 6
+            and w[-6] == stable_sig
+            and w[-3] == stable_sig
+            and w[-5] == w[-2]
+            and w[-4] == w[-1]
+        ):
+            return GuardCheckResult(
+                allowed=False,
+                code="PINGPONG_CYCLE",
+                reason=f"检测到 3 步往返死循环 [{stable_sig}]，强制打断换路！",
+            )
+        return GuardCheckResult(allowed=True)
+
+    def record_pingpong_sig(self, stable_sig: str) -> None:
+        self._cycle_window.append(stable_sig)
+        if len(self._cycle_window) > 14:
+            self._cycle_window = self._cycle_window[-14:]
+
+    def record_turn_sig(self, turn_sig: str) -> None:
+        self._recent_turn_sigs.append(turn_sig)
+        if len(self._recent_turn_sigs) > 8:
+            self._recent_turn_sigs = self._recent_turn_sigs[-8:]
+
+    def extend_step_limit(self, extra_steps: int = 20) -> None:
+        """用户点击“继续”或插话纠偏后扩充本次任务步数上限。"""
         self._step_limit_ceiling += max(1, extra_steps)
+
+    def reset_loop_counters(self) -> None:
+        """用户中途插话纠偏后清空历史雷同计数，防止新指令被旧子目标的熔断误伤。"""
+        self._recent_fingerprints.clear()
+        self._recent_turn_sigs.clear()
+        self._cycle_window.clear()
 
     def unlock_high_risk(self, fp: ActionFingerprint) -> None:
         """仅在用户显式要求“再发一次”时手动解锁指定高危指纹。"""
@@ -136,6 +190,7 @@ class TaskStateMachine:
             self.phase = StepPhase.CONFIRMED
             # 确认推进后清空连续雷同计数，防止后续合法重复操作被误拦
             self._recent_fingerprints.clear()
+            self._recent_turn_sigs.clear()
         elif outcome == "DEFINITE_FAIL":
             self.phase = StepPhase.DEFINITE_FAIL
         else:

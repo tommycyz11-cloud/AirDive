@@ -47,6 +47,33 @@ def is_cjk_char(ch: str) -> bool:
     return bool(ch) and bool(_CJK_SINGLE_RE.match(ch))
 
 
+_OCR_GARBAGE_CHARS = set("@《》“”．、\\äåéïöüîôû％亻弋")
+_KEEP_SINGLE_CHARS = set("×+-><?=★✓✔✕✖")
+
+
+def is_ocr_noise_line(text: str, rect: Tuple[int, int, int, int]) -> bool:
+    """过滤壁纸/视频缩略图上识别出的单字乱码或高噪声伪文本（防止生成误导模型的假编号框）。"""
+    t = (text or "").strip()
+    if not t:
+        return True
+    w = rect[2] - rect[0]
+    h = rect[3] - rect[1]
+    if len(t) == 1:
+        if t in _KEEP_SINGLE_CHARS:
+            return False
+        # 孤立的 '0' 或极小 1 字（如缩略图噪点 '占' 10x9px）极易误导模型点错
+        if t in ("0", "o", "O", ".", ",", "'", '"', "`", "|", "_", "~") or (w <= 14 and h <= 14):
+            return True
+    if len(t) >= 4:
+        bad = sum(1 for ch in t if ch in _OCR_GARBAGE_CHARS)
+        if bad >= 2 and (bad / float(len(t))) >= 0.10:
+            return True
+        parts = t.split()
+        if len(parts) >= 4 and sum(1 for p in parts if len(p) == 1) >= 3:
+            return True
+    return False
+
+
 def clean_cjk_spaces(text: str) -> str:
     """清除连续 CJK 字符之间的多余空白，同时完整保留 ASCII/英文词间正常空格。
 
@@ -160,9 +187,20 @@ async def _recognize_pil_async(
         )
 
     rgba_img = image.convert("RGBA")
-    width, height = rgba_img.size
-    if width <= 0 or height <= 0:
+    orig_w, orig_h = rgba_img.size
+    if orig_w <= 0 or orig_h <= 0:
         return []
+
+    # 保持 1.0x 原生清晰分辨率跑 WinRT OCR（仅对超 2560px 的 4K 屏做轻度缩放），
+    # 确保 1080p/1200p 屏上的小号菜单项（如“文本文档”、“反馈.txt”）全部稳定出框不漏字
+    scale = 1.0
+    if orig_w > 2560:
+        scale = 2560.0 / float(orig_w)
+        rgba_img = rgba_img.resize(
+            (max(1, int(round(orig_w * scale))), max(1, int(round(orig_h * scale)))),
+            Image.Resampling.BILINEAR,
+        )
+    width, height = rgba_img.size
 
     raw_bytes = rgba_img.tobytes()
     writer = DataWriter()
@@ -179,15 +217,16 @@ async def _recognize_pil_async(
 
     ocr_result = await engine.recognize_async(software_bitmap)
     lines: List[OCRLine] = []
+    inv = 1.0 / scale
 
     for raw_line in ocr_result.lines:
         raw_words: List[OCRWord] = []
         for raw_word in raw_line.words:
             br = raw_word.bounding_rect
-            left = int(round(origin_x + float(br.x)))
-            top = int(round(origin_y + float(br.y)))
-            right = int(round(origin_x + float(br.x) + float(br.width)))
-            bottom = int(round(origin_y + float(br.y) + float(br.height)))
+            left = int(round(origin_x + float(br.x) * inv))
+            top = int(round(origin_y + float(br.y) * inv))
+            right = int(round(origin_x + (float(br.x) + float(br.width)) * inv))
+            bottom = int(round(origin_y + (float(br.y) + float(br.height)) * inv))
             if right <= left or bottom <= top:
                 continue
             raw_words.append(OCRWord(text=str(raw_word.text), rect=(left, top, right, bottom)))
@@ -202,6 +241,9 @@ async def _recognize_pil_async(
         line_rect = merged_words[0].rect
         for w in merged_words[1:]:
             line_rect = _merge_rects(line_rect, w.rect)
+
+        if is_ocr_noise_line(line_text, line_rect):
+            continue
 
         lines.append(OCRLine(text=line_text, rect=line_rect, words=merged_words))
 

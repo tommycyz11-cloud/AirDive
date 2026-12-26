@@ -28,8 +28,8 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
-DEFAULT_MAX_DEPTH = 12
-DEFAULT_MAX_NODES = 300
+DEFAULT_MAX_DEPTH = 8
+DEFAULT_MAX_NODES = 150
 DEFAULT_TIMEOUT_S = 1.5
 DEFAULT_BREAKER_THRESHOLD = 2
 DEFAULT_BREAKER_DURATION_S = 60.0
@@ -151,6 +151,63 @@ def _enable_dpi_v2_lightweight() -> None:
         user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
     except Exception:
         pass
+
+
+def _get_hwnd_class_name(hwnd: int) -> str:
+    if not hwnd:
+        return ""
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetClassNameW.restype = ctypes.c_int
+        buf = ctypes.create_unicode_buffer(128)
+        user32.GetClassNameW(wintypes.HWND(hwnd), buf, 128)
+        return buf.value.strip().lower()
+    except Exception:
+        return ""
+
+
+def find_desktop_listview_hwnd() -> int:
+    """定位 Windows 桌面图标控件 SysListView32 (FolderView)，让桌面所有图标 100% 拿到真实 UIA 名称与像素框。"""
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+        user32.FindWindowW.restype = wintypes.HWND
+        user32.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
+        user32.FindWindowExW.restype = wintypes.HWND
+
+        progman = user32.FindWindowW("Progman", None)
+        if progman:
+            defview = user32.FindWindowExW(progman, None, "SHELLDLL_DefView", None)
+            if defview:
+                lv = user32.FindWindowExW(defview, None, "SysListView32", None)
+                if lv:
+                    return int(lv)
+
+        worker = None
+        for _ in range(32):
+            worker = user32.FindWindowExW(None, worker, "WorkerW", None)
+            if not worker:
+                break
+            defview = user32.FindWindowExW(worker, None, "SHELLDLL_DefView", None)
+            if defview:
+                lv = user32.FindWindowExW(defview, None, "SysListView32", None)
+                if lv:
+                    return int(lv)
+    except Exception:
+        pass
+    return 0
+
+
+def _should_supplement_desktop_icons(hwnd: int, proc_name: str) -> bool:
+    """前台处于桌面、任务栏或自家光球浮窗时，补扫桌面图标层避免 QQ/Chrome/微信 漏标序号。"""
+    cls = _get_hwnd_class_name(hwnd)
+    if cls in ("progman", "workerw", "shell_traywnd", "shell_secondarytraywnd", ""):
+        return True
+    p_low = (proc_name or "").lower()
+    if p_low.startswith("python"):
+        return True
+    return False
 
 
 def get_foreground_window_info() -> Tuple[int, str]:
@@ -428,12 +485,17 @@ class _NativeCOMUIAScanner:
 
 
 class _UIAutomationPkgScanner:
-    """基于第三方 `uiautomation` 包的前台窗口扫描器。"""
+    """基于第三方 `uiautomation` 包的前台窗口扫描器（启动即预热 COM，单属性容错不中断子树遍历）。"""
 
     def __init__(self) -> None:
         import uiautomation as auto  # type: ignore
 
         self._auto = auto
+        # 启动即预热 comtypes UIAutomationClient，避免首次 scan 耗时 800ms 触发超时被杀
+        try:
+            _ = auto.GetRootControl()
+        except Exception:
+            pass
 
     def scan_hwnd(
         self,
@@ -453,31 +515,62 @@ class _UIAutomationPkgScanner:
         while stack and visited < max_nodes:
             ctrl, depth = stack.pop()
             visited += 1
+            # 单节点属性容错：绝不因根/容器控件某个属性抛 COMError 而跳过 GetChildren()！
             try:
-                if bool(ctrl.IsOffscreen):
-                    continue
+                is_offscreen = bool(ctrl.IsOffscreen)
+            except Exception:
+                is_offscreen = False
+            if is_offscreen and depth > 0:
+                continue
+
+            try:
                 br = ctrl.BoundingRectangle
                 rect = (int(br.left), int(br.top), int(br.right), int(br.bottom))
-                if (rect[2] - rect[0]) > 0 and (rect[3] - rect[1]) > 0:
-                    ct_name = str(ctrl.ControlTypeName or "Unknown")
-                    if ct_name.endswith("Control") and len(ct_name) > 7:
-                        ct_name = ct_name[:-7]
-                    results.append(
-                        UIAElement(
-                            name=str(ctrl.Name or "").strip(),
-                            control_type=ct_name,
-                            rect=rect,
-                            is_enabled=bool(ctrl.IsEnabled),
-                            is_password=bool(ctrl.IsPassword),
-                            has_focus=bool(ctrl.HasKeyboardFocus),
-                        )
-                    )
-                if depth < max_depth and visited < max_nodes:
-                    children = ctrl.GetChildren() or []
-                    for ch in reversed(children[: max(0, max_nodes - visited)]):
-                        stack.append((ch, depth + 1))
             except Exception:
-                continue
+                rect = (0, 0, 0, 0)
+
+            if (rect[2] - rect[0]) > 1 and (rect[3] - rect[1]) > 1:
+                try:
+                    ct_name = str(ctrl.ControlTypeName or "Unknown")
+                except Exception:
+                    ct_name = "Unknown"
+                if ct_name.endswith("Control") and len(ct_name) > 7:
+                    ct_name = ct_name[:-7]
+                try:
+                    name = str(ctrl.Name or "").strip()
+                except Exception:
+                    name = ""
+                try:
+                    is_enabled = bool(ctrl.IsEnabled)
+                except Exception:
+                    is_enabled = True
+                try:
+                    is_password = bool(ctrl.IsPassword)
+                except Exception:
+                    is_password = False
+                try:
+                    has_focus = bool(ctrl.HasKeyboardFocus)
+                except Exception:
+                    has_focus = False
+
+                results.append(
+                    UIAElement(
+                        name=name,
+                        control_type=ct_name,
+                        rect=rect,
+                        is_enabled=is_enabled,
+                        is_password=is_password,
+                        has_focus=has_focus,
+                    )
+                )
+
+            if depth < max_depth and visited < max_nodes:
+                try:
+                    children = ctrl.GetChildren() or []
+                except Exception:
+                    children = []
+                for ch in reversed(children[: max(0, max_nodes - visited)]):
+                    stack.append((ch, depth + 1))
         return results
 
     def close(self) -> None:
@@ -491,20 +584,27 @@ class _UIAutomationPkgScanner:
 
 def _run_worker_main() -> int:
     _enable_dpi_v2_lightweight()
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
 
     def emit(payload: Dict[str, Any]) -> None:
-        sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        # 必须 ensure_ascii=True：Windows pythonw 子进程默认 stdout 可能是 GBK，
+        # 一旦窗口标题含 \u200e / \u203a 等字符，ensure_ascii=False 会直接抛 UnicodeEncodeError 丢光全部 UIA 元素！
+        sys.stdout.write(json.dumps(payload, ensure_ascii=True) + "\n")
         sys.stdout.flush()
 
     scanner: Any = None
+    fallback_scanner: Any = None
     backend = "none"
     try:
         try:
-            scanner = _UIAutomationPkgScanner()
-            backend = "uiautomation"
-        except Exception:
             scanner = _NativeCOMUIAScanner()
             backend = "win32_com"
+        except Exception:
+            scanner = _UIAutomationPkgScanner()
+            backend = "uiautomation"
     except Exception as exc:
         emit({"event": "ready", "ok": False, "backend": "none", "error": str(exc)})
         return 1
@@ -544,6 +644,29 @@ def _run_worker_main() -> int:
 
                 try:
                     elems = scanner.scan_hwnd(target_hwnd, max_depth=max_depth, max_nodes=max_nodes)
+                    if not elems and backend == "win32_com":
+                        if fallback_scanner is None:
+                            try:
+                                fallback_scanner = _UIAutomationPkgScanner()
+                            except Exception:
+                                fallback_scanner = False
+                        if fallback_scanner:
+                            elems = fallback_scanner.scan_hwnd(target_hwnd, max_depth=max_depth, max_nodes=max_nodes)
+
+                    # 当处在桌面 / 任务栏 / 自家光球前台时，顺手毫秒级补扫桌面图标层 SysListView32，
+                    # 确保 QQ / 微信 / Chrome / 桌面文档全部获得精准真实红框编号！
+                    if _should_supplement_desktop_icons(target_hwnd, proc_name):
+                        desk_lv = find_desktop_listview_hwnd()
+                        if desk_lv and desk_lv != target_hwnd:
+                            try:
+                                desk_elems = scanner.scan_hwnd(desk_lv, max_depth=3, max_nodes=85)
+                                if desk_elems:
+                                    seen_rects = {e.rect for e in elems}
+                                    extra = [e for e in desk_elems if e.rect not in seen_rects]
+                                    elems = extra + elems
+                            except Exception:
+                                pass
+
                     elapsed_ms = (time.perf_counter() - t0) * 1000.0
                     emit(
                         {

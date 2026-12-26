@@ -49,19 +49,39 @@ class UnifiedElement:
     def height(self) -> int:
         return max(0, self.rect[3] - self.rect[1])
 
-    def to_prompt_line(self) -> str:
+    def to_prompt_line(self, screen_rect: Optional[Rect] = None) -> str:
+        """极简压缩格式（省 ~75% 文本 Token，可选附带 2 字空间方位角杜绝桌面图标与任务栏图标混淆）。"""
+        short_name = self.name.replace("\n", " ").strip()[:28]
         flags: List[str] = []
         if not self.is_enabled:
-            flags.append("disabled")
+            flags.append("dis")
         if self.is_password:
-            flags.append("password")
+            flags.append("pwd")
         if self.has_focus:
-            flags.append("focused")
-        flag_str = f" ({','.join(flags)})" if flags else ""
-        return (
-            f"[{self.id}] {self.control_type} {self.name!r} "
-            f"rect={self.rect} center={self.center} src={self.source}{flag_str}"
-        )
+            flags.append("foc")
+        fstr = f"({','.join(flags)})" if flags else ""
+
+        loc = ""
+        if screen_rect is not None:
+            sx, sy, sw, sh = screen_rect
+            cx, cy = self.center
+            rx = max(0, min(1000, int(round(((cx - sx) / float(max(1, sw))) * 1000))))
+            ry = max(0, min(1000, int(round(((cy - sy) / float(max(1, sh))) * 1000))))
+            loc = f"@{rx},{ry}"
+
+        if self.source == "ocr":
+            return f"[{self.id}]{short_name}{loc}{fstr}"
+        short_ct = {
+            "Button": "Btn",
+            "Edit": "Edt",
+            "MenuItem": "Menu",
+            "TabItem": "Tab",
+            "ListItem": "Item",
+            "ComboBox": "Cmb",
+            "CheckBox": "Chk",
+            "Hyperlink": "Lnk",
+        }.get(self.control_type, self.control_type[:4])
+        return f"[{self.id}]{short_ct}:{short_name}{loc}{fstr}"
 
 
 @dataclass
@@ -111,23 +131,60 @@ def _is_valid_rect(r: Rect) -> bool:
     return (r[2] - r[0]) > 1 and (r[3] - r[1]) > 1
 
 
+_INTERACTIVE_UIA_TYPES = {
+    "Button",
+    "Edit",
+    "MenuItem",
+    "TabItem",
+    "ListItem",
+    "TreeItem",
+    "ComboBox",
+    "CheckBox",
+    "RadioButton",
+    "Hyperlink",
+    "SplitButton",
+    "Slider",
+    "Spinner",
+    "DataItem",
+    "HeaderItem",
+}
+
+
 def fuse_elements(
     uia_elements: Sequence[UIAElement],
     ocr_lines: Sequence[OCRLine],
     iou_threshold: float = 0.35,
     containment_threshold: float = 0.80,
+    max_elements: int = 0,
+    priority_rect: Optional[Rect] = None,
 ) -> List[UnifiedElement]:
-    """合并 UIA 元素与 OCR 行，基于 IoU 去重（UIA 优先并补全缺失名称），输出 [1]..[N] 编号列表。"""
-    # 1. 过滤有效 UIA 元素，并对其自身做轻微同位置去重
+    """合并 UIA 元素与 OCR 行，基于 IoU 去重（优先保留可交互 UIA 按钮/输入框并补全缺失名称），输出 [1]..[N] 编号列表。
+
+    若设置 max_elements > 0 且超出上限，先按“可交互性 + 位于前景窗口内 + 有名称”精选 Top-N 后再统一排序编号，
+    保证图上编号 [1..N] 与发送给模型的元素列表 100% 一一对应，绝不出现“图上有号表里无号”。
+    """
+    # 1. 过滤掉大容器噪声（Window/Pane/Group/TitleBar/ScrollBar），只保留可点击交互控件（如 ≡ 打开导航、🔍 搜索、□ 最大化、输入框）
     merged_items: List[UnifiedElement] = []
     for u in uia_elements:
         if not _is_valid_rect(u.rect):
+            continue
+        w = u.rect[2] - u.rect[0]
+        h = u.rect[3] - u.rect[1]
+        if w > 900 and h > 500:
+            continue
+        ct = u.control_type or "Unknown"
+        if ct not in _INTERACTIVE_UIA_TYPES:
+            continue
+        if not u.is_enabled:
+            continue
+        # 剔除过大且无名称的空白占位框
+        if not u.name.strip() and (w > 220 or h > 120):
             continue
         merged_items.append(
             UnifiedElement(
                 id=0,
                 name=u.name.strip(),
-                control_type=u.control_type or "Unknown",
+                control_type=ct,
                 rect=u.rect,
                 source="uia",
                 is_enabled=u.is_enabled,
@@ -187,7 +244,26 @@ def fuse_elements(
                 )
             )
 
-    # 3. 按视觉阅读顺序（从上到下、从左到右）稳定排序并分配 1-based 编号
+    # 3. 若超出上限，先精选高价值元素（UIA 交互控件与前景窗口内元素优先，绝不按面积淘汰桌面小图标）再统一排序编号
+    if max_elements > 0 and len(merged_items) > max_elements:
+        pr = priority_rect
+        has_pr = pr is not None and (pr[2] - pr[0]) > 40 and (pr[3] - pr[1]) > 40
+
+        def _item_priority(item: UnifiedElement) -> Tuple[int, int, int, int, int]:
+            in_fg = 0
+            if has_pr and pr is not None:
+                cx, cy = item.center
+                if pr[0] <= cx <= pr[2] and pr[1] <= cy <= pr[3]:
+                    in_fg = 1
+            is_uia = 1 if item.source in ("uia", "uia+ocr") else 0
+            has_name = 1 if item.name else 0
+            # 按优先级倒序选 Top-N，同级保持从上到下阅读顺序
+            return (-in_fg, -is_uia, -has_name, item.rect[1], item.rect[0])
+
+        merged_items.sort(key=_item_priority)
+        merged_items = merged_items[:max_elements]
+
+    # 4. 按视觉阅读顺序（从上到下、从左到右）稳定排序并分配 1-based 编号
     merged_items.sort(key=lambda e: (e.rect[1], e.rect[0], e.rect[3], e.rect[2]))
     for idx, item in enumerate(merged_items, start=1):
         item.id = idx
@@ -209,12 +285,48 @@ def render_som_image(
     elements: Sequence[UnifiedElement],
     origin_x: int = 0,
     origin_y: int = 0,
+    draw_ruler: bool = True,
+    missed_click_virtual: Optional[Tuple[int, int]] = None,
+    target_max_edge: Optional[int] = None,
 ) -> Image.Image:
-    """在截屏副本上绘制 Set-of-Mark (SoM) 编号框，坐标自动从虚拟桌面像素换算至图像局部坐标。"""
-    canvas = image.copy().convert("RGB")
-    draw = ImageDraw.Draw(canvas)
-    font = _load_label_font(size=13)
+    """先缩放到模型实际接收尺寸，再 1:1 像素锐利绘制 SoM 编号框 + 100~900 十字参考网线 + 上步点空洋红 ✕。
+
+    关键改进（v3.5）：先缩图后标注，彻底消除原图画 15px 缩放后糊成 9px 的问题；
+    四边刻度与全屏锚点严格统一为 0~1000 整数坐标系（100, 200, ..., 900）。
+    """
+    src_w, src_h = image.size
+    if target_max_edge and target_max_edge > 0 and max(src_w, src_h) > target_max_edge:
+        ratio = target_max_edge / float(max(src_w, src_h))
+        new_w = max(1, int(round(src_w * ratio)))
+        new_h = max(1, int(round(src_h * ratio)))
+        resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
+        base = image.resize((new_w, new_h), resample=resample)
+    else:
+        base = image.copy()
+
+    canvas = base.convert("RGBA")
     img_w, img_h = canvas.size
+    sx = img_w / float(max(1, src_w))
+    sy = img_h / float(max(1, src_h))
+
+    # 1. 先叠一层超淡全屏 1px 100~900 半透明参考网线（500 中线微亮琥珀色）
+    if draw_ruler and img_w >= 400 and img_h >= 300:
+        grid_layer = Image.new("RGBA", (img_w, img_h), (0, 0, 0, 0))
+        gdraw = ImageDraw.Draw(grid_layer)
+        for i in range(1, 10):
+            frac = i / 10.0
+            tx = int(round(img_w * frac))
+            ty = int(round(img_h * frac))
+            line_col = (245, 158, 11, 82) if i == 5 else (100, 116, 139, 58)
+            gdraw.line([(tx, 0), (tx, img_h)], fill=line_col, width=1)
+            gdraw.line([(0, ty), (img_w, ty)], fill=line_col, width=1)
+        canvas = Image.alpha_composite(canvas, grid_layer)
+
+    canvas_rgb = canvas.convert("RGB")
+    draw = ImageDraw.Draw(canvas_rgb)
+    # 1:1 最终像素空间直接绘制 14px 粗体白描边角标与 11px 锐利刻度，绝不再二次缩放变糊
+    font = _load_label_font(size=14)
+    ruler_font = _load_label_font(size=11)
 
     palette = {
         "uia": (220, 38, 38),      # 鲜红
@@ -223,10 +335,10 @@ def render_som_image(
     }
 
     for elem in elements:
-        x1 = max(0, min(img_w - 1, elem.rect[0] - origin_x))
-        y1 = max(0, min(img_h - 1, elem.rect[1] - origin_y))
-        x2 = max(0, min(img_w - 1, elem.rect[2] - origin_x))
-        y2 = max(0, min(img_h - 1, elem.rect[3] - origin_y))
+        x1 = max(0, min(img_w - 1, int(round((elem.rect[0] - origin_x) * sx))))
+        y1 = max(0, min(img_h - 1, int(round((elem.rect[1] - origin_y) * sy))))
+        x2 = max(0, min(img_w - 1, int(round((elem.rect[2] - origin_x) * sx))))
+        y2 = max(0, min(img_h - 1, int(round((elem.rect[3] - origin_y) * sy))))
         if x2 <= x1 or y2 <= y1:
             continue
 
@@ -246,10 +358,54 @@ def render_som_image(
         bx2 = min(img_w - 1, bx1 + badge_w)
         by2 = min(img_h - 1, by1 + badge_h)
 
-        draw.rectangle([bx1, by1, bx2, by2], fill=color)
+        # 白色微描边让编号在深浅背景上均锐利清晰，杜绝把 [9] 看成 [8]
+        draw.rectangle([bx1, by1, bx2, by2], fill=color, outline=(255, 255, 255), width=1)
         draw.text((bx1 + pad_x, by1 + pad_y - bbox[1]), label, fill=(255, 255, 255), font=font)
 
-    return canvas
+    # 2. 四边 100~900 高对比刻度胶囊（严格与 0~1000 坐标量纲统一）
+    if draw_ruler and img_w >= 400 and img_h >= 300:
+        tick_col = (250, 204, 21)
+        pill_bg = (15, 23, 42)
+        for i in range(1, 10):
+            frac = i / 10.0
+            tag = str(i * 100)
+            tx = int(round(img_w * frac))
+            draw.line([(tx, 0), (tx, 9)], fill=tick_col, width=2)
+            draw.line([(tx, img_h - 9), (tx, img_h - 1)], fill=tick_col, width=2)
+            tb = draw.textbbox((0, 0), tag, font=ruler_font)
+            tw, th = tb[2] - tb[0], tb[3] - tb[1]
+            rx1 = max(0, min(img_w - tw - 6, tx - (tw // 2) - 3))
+            draw.rectangle([rx1, 1, rx1 + tw + 5, th + 5], fill=pill_bg)
+            draw.text((rx1 + 3, 2 - tb[1]), tag, fill=tick_col, font=ruler_font)
+
+            ty = int(round(img_h * frac))
+            draw.line([(0, ty), (9, ty)], fill=tick_col, width=2)
+            draw.line([(img_w - 9, ty), (img_w - 1, ty)], fill=tick_col, width=2)
+            ry1 = max(0, min(img_h - th - 5, ty - (th // 2) - 2))
+            draw.rectangle([1, ry1, tw + 6, ry1 + th + 4], fill=pill_bg)
+            draw.text((3, ry1 + 2 - tb[1]), tag, fill=tick_col, font=ruler_font)
+
+    # 3. 视觉闭环自纠：绘制“中心完全留空”的洋红空心准星环（绝不遮盖单选框/复选框/小图标本体像素！）
+    if missed_click_virtual is not None:
+        mx = int(round((missed_click_virtual[0] - origin_x) * sx))
+        my = int(round((missed_click_virtual[1] - origin_y) * sy))
+        if 0 <= mx < img_w and 0 <= my < img_h:
+            r_out = 16
+            r_in = 13
+            r_tick = 22
+            # 外圈双层白/洋红细环，中心半径 13px 内 100% 透明不遮挡
+            draw.ellipse([mx - r_out, my - r_out, mx + r_out, my + r_out], outline=(255, 255, 255), width=3)
+            draw.ellipse([mx - r_out, my - r_out, mx + r_out, my + r_out], outline=(236, 72, 153), width=2)
+            # 四个外向短准星刻度（只画在环外，不穿越圆心）
+            for (x1, y1, x2, y2) in (
+                (mx, my - r_tick, mx, my - r_in),
+                (mx, my + r_in, mx, my + r_tick),
+                (mx - r_tick, my, mx - r_in, my),
+                (mx + r_in, my, mx + r_tick, my),
+            ):
+                draw.line([(x1, y1), (x2, y2)], fill=(236, 72, 153), width=2)
+
+    return canvas_rgb
 
 
 def _row_index_to_letters(row_idx: int) -> str:
@@ -272,17 +428,16 @@ def _letters_to_row_index(letters: str) -> int:
 
 
 def parse_grid_cell(cell: str, cols: int = 6, rows: int = 4) -> Tuple[int, int]:
-    """解析网格编号（如 'B3'）为 0-based `(row_idx, col_idx)`。"""
-    m = _CELL_LABEL_RE.match(cell)
+    """解析网格编号（如 'B3'）为 0-based `(row_idx, col_idx)`；越界或行列写反时自动转置/钳位绝不崩溃。"""
+    m = _CELL_LABEL_RE.match(cell or "")
     if not m:
-        raise ValueError(f"Invalid grid cell label: {cell!r}")
+        return rows // 2, cols // 2
     row_idx = _letters_to_row_index(m.group(1))
     col_idx = int(m.group(2)) - 1
-    if not (0 <= row_idx < rows and 0 <= col_idx < cols):
-        raise ValueError(
-            f"Grid cell {cell!r} out of bounds for {cols}x{rows} grid "
-            f"(row={row_idx}, col={col_idx})"
-        )
+    if row_idx >= rows and row_idx < cols and 0 <= col_idx < rows:
+        row_idx, col_idx = col_idx, row_idx
+    row_idx = max(0, min(rows - 1, row_idx))
+    col_idx = max(0, min(cols - 1, col_idx))
     return row_idx, col_idx
 
 

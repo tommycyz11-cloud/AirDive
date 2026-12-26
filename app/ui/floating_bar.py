@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
 from app.ui.hud_overlay import (
     apply_capture_exclusion,
     apply_topmost_tool_styles,
+    virtual_rect_to_qt_global,
 )
 
 _DOT_COLORS = {
@@ -102,7 +103,7 @@ class CommandInputEdit(QPlainTextEdit):
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
-        self.setPlaceholderText("输入指令，或输入 demo 体验视觉演示…")
+        self.setPlaceholderText("输入指令，回车或点右侧「发送」直接执行…")
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setFixedHeight(32)
@@ -149,7 +150,6 @@ class FloatingBar(QWidget):
     """暗色半透明悬浮胶囊主控制条（可拖拽、可折叠为悬浮球）。"""
 
     command_submitted = Signal(str)
-    mode_changed = Signal(str)          # "act" | "guide"
     pause_toggled = Signal(bool)        # True = paused, False = resumed
     emergency_stop_clicked = Signal()
     settings_requested = Signal()
@@ -162,12 +162,12 @@ class FloatingBar(QWidget):
         self._capture_excluded: bool = False
 
         self._state: str = "idle"
-        self._mode: str = "act"
         self._paused: bool = False
         self._collapsed: bool = False
         self._drag_offset: Optional[QPoint] = None
         self._drag_moved: bool = False
 
+        self.setWindowTitle("SkydiveDesktopFloatingBar")
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
@@ -204,22 +204,36 @@ class FloatingBar(QWidget):
         self._dot = BreathingDot(self._capsule)
         row.addWidget(self._dot)
 
-        # 2. 指令输入框
+        # 2. 指令输入框 + 醒目发送按钮
         self._input = CommandInputEdit(self._capsule)
-        self._input.setMinimumWidth(230)
-        self._input.setMaximumWidth(300)
+        self._input.setMinimumWidth(220)
+        self._input.setMaximumWidth(280)
         self._input.submitted.connect(self._on_command_submitted)
         row.addWidget(self._input, 1)
 
-        # 3. 模式切换（🤖 代操作 / 👆 仅指引）
-        self._btn_mode = QPushButton("🤖 代操作")
-        self._btn_mode.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._btn_mode.setFixedHeight(32)
-        self._btn_mode.clicked.connect(self._toggle_mode)
-        self._refresh_mode_style()
-        row.addWidget(self._btn_mode)
+        self._btn_send = QPushButton("➤ 发送")
+        self._btn_send.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_send.setFixedHeight(32)
+        self._btn_send.setStyleSheet(
+            """
+            QPushButton {
+                background-color: #6366F1;
+                color: #FFFFFF;
+                border: none;
+                border-radius: 10px;
+                padding: 0 12px;
+                font-family: 'Microsoft YaHei UI';
+                font-size: 12px;
+                font-weight: 700;
+            }
+            QPushButton:hover { background-color: #818CF8; }
+            QPushButton:pressed { background-color: #4F46E5; }
+            """
+        )
+        self._btn_send.clicked.connect(self._on_send_clicked)
+        row.addWidget(self._btn_send)
 
-        # 4. 暂停 / 继续
+        # 3. 暂停 / 继续
         self._btn_pause = QPushButton("⏸ 暂停")
         self._btn_pause.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_pause.setFixedHeight(32)
@@ -294,38 +308,6 @@ class FloatingBar(QWidget):
 
         outer.addWidget(self._capsule)
 
-        # ── 首次启动轻提示：视觉演示快捷入口 ───────────────────────────────
-        hint_row = QHBoxLayout()
-        hint_row.setContentsMargins(0, 0, 0, 0)
-        hint_row.addStretch(1)
-
-        self._btn_demo_hint = QPushButton("✨ 视觉演示（5秒安全体验 HUD 与确认弹窗）")
-        self._btn_demo_hint.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._btn_demo_hint.setStyleSheet(
-            """
-            QPushButton {
-                background-color: rgba(15, 23, 42, 200);
-                color: #C4B5FD;
-                border: 1px solid rgba(124, 92, 255, 0.45);
-                border-radius: 12px;
-                padding: 4px 12px;
-                font-family: 'Microsoft YaHei UI';
-                font-size: 11px;
-            }
-            QPushButton:hover {
-                background-color: rgba(124, 92, 255, 0.25);
-                color: #FFFFFF;
-            }
-            """
-        )
-        self._btn_demo_hint.clicked.connect(self._on_demo_hint_clicked)
-        hint_row.addWidget(self._btn_demo_hint)
-        hint_row.addStretch(1)
-
-        self._hint_container = QWidget(self)
-        self._hint_container.setLayout(hint_row)
-        outer.addWidget(self._hint_container)
-
         # ── 折叠态悬浮球 ───────────────────────────────────────────────────
         self._ball = QWidget(self)
         self._ball.setObjectName("ball")
@@ -358,8 +340,25 @@ class FloatingBar(QWidget):
         avail = scr.availableGeometry()
         self.adjustSize()
         x = avail.left() + (avail.width() - self.width()) // 2
-        y = avail.bottom() - self.height() - 96
+        y = avail.bottom() - self.height() - 14
         self.move(max(avail.left() + 12, x), max(avail.top() + 12, y))
+
+    def dodge_point_virtual(self, vx: int, vy: int) -> bool:
+        """若 AI 即将点击的物理坐标正好落在悬浮条区域内，自动把悬浮条挪到屏幕对侧让路，防止误点自家窗口。"""
+        if not self.isVisible():
+            return False
+        target_qt, screen = virtual_rect_to_qt_global((vx - 16, vy - 16, 32, 32))
+        if not self.frameGeometry().adjusted(-8, -8, 8, 8).intersects(target_qt):
+            return False
+        avail = screen.availableGeometry() if screen is not None else QGuiApplication.primaryScreen().availableGeometry()
+        cur_cy = self.frameGeometry().center().y()
+        x = max(avail.left() + 12, min(self.x(), avail.right() - self.width() - 12))
+        if cur_cy >= avail.center().y():
+            new_y = avail.top() + 14
+        else:
+            new_y = avail.bottom() - self.height() - 14
+        self.move(x, max(avail.top() + 12, new_y))
+        return True
 
     # ── Win32 防自拍与置顶保障 ─────────────────────────────────────────────
 
@@ -390,9 +389,14 @@ class FloatingBar(QWidget):
 
         running = state in ("thinking", "acting", "confirm")
         if running:
-            self._input.setPlaceholderText("随时插话纠偏…")
+            self._input.setPlaceholderText("随时插话纠偏…（输入“停”立即中止）")
+            self._btn_send.setText("💬 纠偏")
+        elif state == "paused":
+            self._input.setPlaceholderText("已暂停：输入纠偏指令直接续跑，或点「继续」…")
+            self._btn_send.setText("💬 纠偏")
         else:
-            self._input.setPlaceholderText("输入指令，或输入 demo 体验视觉演示…")
+            self._input.setPlaceholderText("输入指令，回车或点右侧「发送」直接执行…")
+            self._btn_send.setText("➤ 发送")
 
         if state == "paused":
             self._paused = True
@@ -400,17 +404,12 @@ class FloatingBar(QWidget):
             self._paused = False
         self._refresh_pause_style()
 
-    def set_mode(self, mode: str) -> None:
-        self._mode = "guide" if mode == "guide" else "act"
-        self._refresh_mode_style()
-
     def set_collapsed(self, collapsed: bool) -> None:
         if self._collapsed == collapsed:
             return
         old_center = self.geometry().center()
         self._collapsed = collapsed
         self._capsule.setVisible(not collapsed)
-        self._hint_container.setVisible(not collapsed and self._btn_demo_hint.isVisible())
         self._ball.setVisible(collapsed)
         self.adjustSize()
         new_pos = QPoint(old_center.x() - self.width() // 2, old_center.y() - self.height() // 2)
@@ -418,65 +417,25 @@ class FloatingBar(QWidget):
         self._ensure_native_styles(force=True)
 
     def hide_demo_hint(self) -> None:
-        self._btn_demo_hint.hide()
-        self._hint_container.hide()
-        self.adjustSize()
+        pass
 
     # ── 内部交互逻辑 ───────────────────────────────────────────────────────
 
+    def _on_send_clicked(self) -> None:
+        text = self._input.toPlainText().strip()
+        if text:
+            self._input.clear()
+            self._input.setFixedHeight(32)
+            self._on_command_submitted(text)
+
     def _on_command_submitted(self, text: str) -> None:
-        self.hide_demo_hint()
+        self._input.clearFocus()
         self.command_submitted.emit(text)
-
-    def _on_demo_hint_clicked(self) -> None:
-        self.hide_demo_hint()
-        self.demo_requested.emit()
-
-    def _toggle_mode(self) -> None:
-        self._mode = "guide" if self._mode == "act" else "act"
-        self._refresh_mode_style()
-        self.mode_changed.emit(self._mode)
 
     def _toggle_pause(self) -> None:
         self._paused = not self._paused
         self._refresh_pause_style()
         self.pause_toggled.emit(self._paused)
-
-    def _refresh_mode_style(self) -> None:
-        if self._mode == "act":
-            self._btn_mode.setText("🤖 代操作")
-            self._btn_mode.setStyleSheet(
-                """
-                QPushButton {
-                    background-color: rgba(16, 185, 129, 0.20);
-                    color: #6EE7B7;
-                    border: 1px solid rgba(16, 185, 129, 0.45);
-                    border-radius: 10px;
-                    padding: 0 10px;
-                    font-family: 'Microsoft YaHei UI';
-                    font-size: 12px;
-                    font-weight: 600;
-                }
-                QPushButton:hover { background-color: rgba(16, 185, 129, 0.32); }
-                """
-            )
-        else:
-            self._btn_mode.setText("👆 仅指引")
-            self._btn_mode.setStyleSheet(
-                """
-                QPushButton {
-                    background-color: rgba(56, 189, 248, 0.20);
-                    color: #7DD3FC;
-                    border: 1px solid rgba(56, 189, 248, 0.45);
-                    border-radius: 10px;
-                    padding: 0 10px;
-                    font-family: 'Microsoft YaHei UI';
-                    font-size: 12px;
-                    font-weight: 600;
-                }
-                QPushButton:hover { background-color: rgba(56, 189, 248, 0.32); }
-                """
-            )
 
     def _refresh_pause_style(self) -> None:
         if self._paused:

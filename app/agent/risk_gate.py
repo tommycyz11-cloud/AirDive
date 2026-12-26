@@ -15,10 +15,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Iterable, Optional
 
-HIGH_RISK_TEXT_KEYWORDS = (
-    "发送",
-    "发表",
-    "发布",
+# 绝对不可逆/破坏性/财务类高危词（任何软件中都拦截）
+ALWAYS_HIGH_RISK_KEYWORDS = (
     "删除",
     "移除",
     "清空",
@@ -29,16 +27,14 @@ HIGH_RISK_TEXT_KEYWORDS = (
     "转账",
     "立即购买",
     "确认下单",
-    "提交",
-    "确认提交",
     "覆盖",
+    "覆盖保存",
+    "另存为文本文件",
     "替换",
     "卸载",
     "注销",
     "退出登录",
     "允许访问",
-    "同意并继续",
-    "send",
     "delete",
     "remove",
     "erase",
@@ -46,13 +42,24 @@ HIGH_RISK_TEXT_KEYWORDS = (
     "pay",
     "checkout",
     "purchase",
-    "submit",
     "overwrite",
+    "save as plain text",
     "uninstall",
     "authorize",
 )
 
-# 前台命中这些进程时，对 Enter/Ctrl+Enter 和无文字纯图标启用本地硬闸门
+# 仅在聊天/邮箱/电商等对外通讯或交易上下文中才拦截的发送/提交类词（不误拦 Gemini/ChatGPT/搜索框提问）
+COMM_ONLY_HIGH_RISK_KEYWORDS = (
+    "发送",
+    "发表",
+    "发布",
+    "提交",
+    "确认提交",
+    "send",
+    "submit",
+)
+
+# 前台命中这些进程时，对 Enter/Ctrl+Enter、发送/提交词 和无文字纯图标启用本地硬闸门
 SENSITIVE_COMM_PROCESSES = (
     "wechat",
     "weixin",
@@ -131,9 +138,10 @@ def evaluate_risk(
     fg_process: str = "",
     fg_title: str = "",
 ) -> RiskDecision:
-    """对单步待执行动作进行双层高危评估（独立于规划模型，防漏报与防 Prompt 注入）。"""
+    """对单步待执行动作进行双层高危评估（独立于规划模型，防漏报且不误拦普通 AI 问答）。"""
     reasons: list[str] = []
     act = action_type.strip().lower()
+    in_comm = _is_comm_or_commerce_context(fg_process, fg_title)
 
     # 绝对红线：密码框禁止自动输入
     if target_is_password and act in ("type_text", "click", "hotkey"):
@@ -148,36 +156,39 @@ def evaluate_risk(
     if model_high_risk:
         reasons.append("model_flagged_high_risk")
 
-    # 层 1：目标文案或意图命中高危词
+    # 层 1：不可逆/财务破坏词（全局拦截）+ 发送/提交词（仅对外通讯/交易拦截）
     combined = f"{target_text} {intent_label}".lower()
-    for kw in HIGH_RISK_TEXT_KEYWORDS:
+    for kw in ALWAYS_HIGH_RISK_KEYWORDS:
         if kw in combined:
             reasons.append(f"keyword:{kw}")
             break
+    if in_comm:
+        for kw in COMM_ONLY_HIGH_RISK_KEYWORDS:
+            if kw in combined:
+                reasons.append(f"comm_keyword:{kw}")
+                break
 
     # 层 2：危险组合键硬规则
     norm_keys = _normalize_hotkey(keys)
     if act == "hotkey" and norm_keys:
         if set(norm_keys) in (
-            {"r", "win"},
             {"delete", "shift"},
             {"alt", "f4"},
         ):
             reasons.append(f"dangerous_hotkey:{'+'.join(norm_keys)}")
 
         # 聊天/邮箱/电商客户端内的 Enter / Ctrl+Enter / Alt+S 极易误发送消息或提交订单
-        if _is_comm_or_commerce_context(fg_process, fg_title):
-            if set(norm_keys) in (
-                {"enter"},
-                {"return"},
-                {"ctrl", "enter"},
-                {"ctrl", "return"},
-                {"alt", "s"},
-            ):
-                reasons.append(f"comm_send_hotkey:{'+'.join(norm_keys)}")
+        if in_comm and set(norm_keys) in (
+            {"enter"},
+            {"return"},
+            {"ctrl", "enter"},
+            {"ctrl", "return"},
+            {"alt", "s"},
+        ):
+            reasons.append(f"comm_send_hotkey:{'+'.join(norm_keys)}")
 
     # 层 2：聊天/邮箱/电商客户端内点击无文本纯图标（如纸飞机发送/垃圾桶）强制确认
-    if act in ("click", "double_click") and _is_comm_or_commerce_context(fg_process, fg_title):
+    if act in ("click", "double_click") and in_comm:
         if not (target_text or "").strip():
             reasons.append("comm_unknown_textless_icon")
 
@@ -198,8 +209,8 @@ def evaluate_risk(
             summary=f"高危操作拦截：{desc}（触发：{', '.join(reasons)}）",
         )
 
-    # 黄灯：保存/关闭等中低风险提示（不阻塞但 HUD 标注）
-    if act == "hotkey" and set(norm_keys) == {"ctrl", "s"}:
-        return RiskDecision(level="YELLOW", requires_confirm=False, reasons=("save_hotkey",), summary="保存快捷键")
+    # 黄灯：保存/Win+R 提示（不弹阻塞确认）
+    if act == "hotkey" and set(norm_keys) in ({"ctrl", "s"}, {"r", "win"}):
+        return RiskDecision(level="YELLOW", requires_confirm=False, reasons=("yellow_hotkey",), summary="中风险快捷键")
 
     return RiskDecision(level="GREEN", requires_confirm=False, reasons=(), summary="常规安全动作")

@@ -19,7 +19,7 @@ import time
 from dataclasses import dataclass
 from typing import Optional
 
-from app.execution.win32_input import ActionResult, hotkey, send_unicode_text
+from app.execution.win32_input import ActionResult, has_open_popup_menu, hotkey, send_unicode_text
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -172,6 +172,17 @@ def type_text(
 
     if not text:
         return ActionResult(True, "DISPATCHED", "empty text")
+
+    # 代码硬兜底：右键菜单弹出期间输入 1~2 个纯字母加速键（如 w / t）绝不走 Ctrl+V 粘贴，改发真实 VK 物理键！
+    if len(text) <= 2 and text.isascii() and text.isalnum() and has_open_popup_menu():
+        last_res = ActionResult(True, "DISPATCHED")
+        for idx, ch in enumerate(text.lower()):
+            last_res = hotkey([ch])
+            if not last_res.ok:
+                return last_res
+            if idx < len(text) - 1:
+                time.sleep(0.12)
+        return last_res
 
     if prefer_clipboard:
         snapshot = _read_clipboard_snapshot()

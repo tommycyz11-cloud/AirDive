@@ -13,11 +13,13 @@
 
 from __future__ import annotations
 
+from collections import deque
 import ctypes
 from ctypes import wintypes
 import math
 import sys
-from typing import Dict, List, Optional, Tuple
+import time
+from typing import Deque, Dict, List, Optional, Tuple
 
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer
 from PySide6.QtGui import (
@@ -25,10 +27,12 @@ from PySide6.QtGui import (
     QFont,
     QFontMetrics,
     QGuiApplication,
+    QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
     QPolygonF,
+    QRadialGradient,
     QScreen,
 )
 from PySide6.QtWidgets import QWidget
@@ -256,6 +260,18 @@ class ScreenHudOverlay(QWidget):
         self._subtitle: str = ""
         self._show_subtitle_here: bool = monitor.is_primary
 
+        # v3.2 专属放大发光 AI 虚拟光标 + 彗星光尾 + 点击水波纹 + 输入指示徽章
+        self._ai_cursor_pos: Optional[QPointF] = None
+        self._ai_cursor_label: str = ""
+        self._ai_cursor_kind: str = "move"  # "move" | "click" | "double_click" | "right_click" | "typing"
+        self._ai_trail: Deque[QPointF] = deque(maxlen=9)
+        self._ripple_pos: Optional[QPointF] = None
+        self._ripple_start_t: float = 0.0
+        self._ripple_color: QColor = QColor(34, 211, 238)
+        self._fx_timer = QTimer(self)
+        self._fx_timer.setInterval(20)  # 50fps 仅在波纹播放期间开启，平时零 CPU
+        self._fx_timer.timeout.connect(self._tick_fx)
+
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
@@ -338,11 +354,63 @@ class ScreenHudOverlay(QWidget):
         if self._show_subtitle_here:
             self.update()
 
+    def update_ai_cursor_virtual(self, vx: int, vy: int, label: str = "", kind: str = "move") -> None:
+        """更新专属大号发光 AI 光标位置、拖尾、点击波纹或输入态徽章（100% 穿透且抓屏隐身）。"""
+        in_mon = (
+            self.monitor.left <= vx < self.monitor.right
+            and self.monitor.top <= vy < self.monitor.bottom
+        )
+        if not in_mon:
+            if self._ai_cursor_pos is not None:
+                self._ai_cursor_pos = None
+                self._ai_trail.clear()
+                self.update()
+            return
+
+        sg = self.target_screen.geometry()
+        scale_x = self.monitor.width / max(1, sg.width())
+        scale_y = self.monitor.height / max(1, sg.height())
+        pt = QPointF((vx - self.monitor.left) / scale_x, (vy - self.monitor.top) / scale_y)
+        self._ai_cursor_pos = pt
+        if label:
+            self._ai_cursor_label = label[:24]
+        self._ai_cursor_kind = kind
+        if kind == "move":
+            self._ai_trail.append(pt)
+        elif kind in ("click", "double_click", "right_click"):
+            if self._ai_trail:
+                self._ai_trail.append(pt)
+            self._ripple_pos = pt
+            self._ripple_start_t = time.monotonic()
+            self._ripple_color = (
+                QColor(245, 158, 11) if kind == "right_click" else QColor(16, 185, 129)
+            )
+            if not self._fx_timer.isActive():
+                self._fx_timer.start()
+        elif kind == "typing":
+            self._ai_trail.clear()
+        self.update()
+
+    def hide_ai_cursor(self) -> None:
+        self._ai_cursor_pos = None
+        self._ai_cursor_label = ""
+        self._ai_trail.clear()
+        self._ripple_pos = None
+        self._fx_timer.stop()
+        self.update()
+
+    def _tick_fx(self) -> None:
+        if self._ripple_pos is None or (time.monotonic() - self._ripple_start_t) > 0.34:
+            self._ripple_pos = None
+            self._fx_timer.stop()
+        self.update()
+
     def clear_visuals(self) -> None:
         self._state = "idle"
         self._highlight_local = None
         self._highlight_label = ""
         self._subtitle = ""
+        self.hide_ai_cursor()
         self.update()
 
     # ── 轻量级绘制 ─────────────────────────────────────────────────────────
@@ -354,10 +422,127 @@ class ScreenHudOverlay(QWidget):
         self._draw_glow_border(painter)
         if self._highlight_local is not None:
             self._draw_target_highlight(painter)
+        if self._ai_cursor_pos is not None or self._ripple_pos is not None:
+            self._draw_ai_cursor_and_fx(painter)
         if self._show_subtitle_here and self._subtitle:
             self._draw_subtitle_bar(painter)
 
         painter.end()
+
+    def _draw_ai_cursor_and_fx(self, painter: QPainter) -> None:
+        """绘制比系统光标大一号（38px）的专属极光 AI 鼠标指针、柔和彗星光尾、点击水波纹与输入徽章。"""
+        # 1. 点击扩散波纹
+        if self._ripple_pos is not None:
+            elapsed = time.monotonic() - self._ripple_start_t
+            prog = max(0.0, min(1.0, elapsed / 0.34))
+            r1 = 6.0 + prog * 30.0
+            a1 = int(225 * (1.0 - prog))
+            c1 = QColor(self._ripple_color)
+            c1.setAlpha(a1)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(c1, 2.8 * (1.0 - prog * 0.4)))
+            painter.drawEllipse(self._ripple_pos, r1, r1)
+
+            r2 = 4.0 + prog * 18.0
+            c2 = QColor(255, 255, 255, int(190 * (1.0 - prog)))
+            painter.setPen(QPen(c2, 1.5))
+            painter.drawEllipse(self._ripple_pos, r2, r2)
+
+        # 2. 快速平滑移动的彗星光尾
+        if len(self._ai_trail) >= 2:
+            pts = list(self._ai_trail)
+            n = len(pts) - 1
+            for i in range(n):
+                ratio = (i + 1) / float(n)
+                c = QColor(56, 189, 248, int(15 + 115 * ratio))
+                pen = QPen(c, 1.5 + 4.5 * ratio, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+                painter.setPen(pen)
+                painter.drawLine(pts[i], pts[i + 1])
+
+        if self._ai_cursor_pos is None:
+            return
+
+        pt = self._ai_cursor_pos
+        # 3. 光标外层柔光晕
+        halo = QRadialGradient(QPointF(pt.x() + 10.0, pt.y() + 14.0), 30.0)
+        halo_c = QColor(16, 185, 129, 95) if self._ai_cursor_kind == "typing" else QColor(124, 92, 255, 105)
+        halo.setColorAt(0.0, halo_c)
+        halo.setColorAt(1.0, QColor(124, 92, 255, 0))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(halo)
+        painter.drawEllipse(QPointF(pt.x() + 10.0, pt.y() + 14.0), 30.0, 30.0)
+
+        # 4. 大号 38px 科幻流光指针（尖端精确对齐目标点击点 pt）
+        poly = QPolygonF(
+            [
+                QPointF(pt.x(), pt.y()),
+                QPointF(pt.x() + 2.5, pt.y() + 33.5),
+                QPointF(pt.x() + 11.2, pt.y() + 25.2),
+                QPointF(pt.x() + 17.5, pt.y() + 36.5),
+                QPointF(pt.x() + 22.8, pt.y() + 33.8),
+                QPointF(pt.x() + 16.5, pt.y() + 22.6),
+                QPointF(pt.x() + 27.0, pt.y() + 21.5),
+            ]
+        )
+        grad = QLinearGradient(pt, QPointF(pt.x() + 24.0, pt.y() + 34.0))
+        if self._ai_cursor_kind == "typing":
+            grad.setColorAt(0.0, QColor(52, 211, 153))
+            grad.setColorAt(1.0, QColor(14, 165, 233))
+        else:
+            grad.setColorAt(0.0, QColor(124, 92, 255))
+            grad.setColorAt(0.6, QColor(56, 189, 248))
+            grad.setColorAt(1.0, QColor(16, 185, 129))
+
+        # 外阴影轮廓保证浅色背景同样极高辨识度
+        painter.setPen(
+            QPen(
+                QColor(15, 23, 42, 185),
+                4.0,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+                Qt.PenJoinStyle.RoundJoin,
+            )
+        )
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPolygon(poly)
+
+        painter.setBrush(grad)
+        painter.setPen(
+            QPen(
+                QColor(255, 255, 255, 248),
+                1.9,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+                Qt.PenJoinStyle.RoundJoin,
+            )
+        )
+        painter.drawPolygon(poly)
+
+        # 5. 跟随指针的极简状态小胶囊（输入时醒目展示「⌨ 输入中…」，操作时显示当前动作）
+        tag_text = self._ai_cursor_label
+        if self._ai_cursor_kind == "typing":
+            tag_text = f"⌨ {tag_text}" if tag_text else "⌨ 正在输入…"
+        elif tag_text:
+            tag_text = f"AI · {tag_text}"
+        if tag_text:
+            font = QFont("Microsoft YaHei UI", 9, QFont.Weight.DemiBold)
+            painter.setFont(font)
+            fm = QFontMetrics(font)
+            elided = fm.elidedText(tag_text, Qt.TextElideMode.ElideRight, 185)
+            tw = fm.horizontalAdvance(elided)
+            th = fm.height()
+            pw = tw + 16.0
+            ph = th + 8.0
+            px = min(float(self.width()) - pw - 8.0, pt.x() + 24.0)
+            py = min(float(self.height()) - ph - 8.0, pt.y() + 26.0)
+            pill = QRectF(max(8.0, px), max(8.0, py), pw, ph)
+            bg = QColor(6, 78, 59, 232) if self._ai_cursor_kind == "typing" else QColor(15, 23, 42, 228)
+            bd = QColor(52, 211, 153, 220) if self._ai_cursor_kind == "typing" else QColor(124, 92, 255, 210)
+            painter.setBrush(bg)
+            painter.setPen(QPen(bd, 1.3))
+            painter.drawRoundedRect(pill, ph / 2.0, ph / 2.0)
+            painter.setPen(QColor(248, 250, 252))
+            painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, elided)
 
     def _draw_glow_border(self, painter: QPainter) -> None:
         base_color = HUD_STATE_COLORS.get(self._state)
@@ -500,7 +685,15 @@ class ScreenHudOverlay(QWidget):
         shadow_pen = QPen(QColor(15, 23, 42, 210), 8.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
         painter.setPen(shadow_pen)
         painter.drawLine(tail, shaft_end)
-        painter.setPen(QPen(QColor(15, 23, 42, 210), 3.0, Qt.PenStyle.SolidLine, Qt.PenJoinStyle.RoundJoin))
+        painter.setPen(
+            QPen(
+                QColor(15, 23, 42, 210),
+                3.0,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+                Qt.PenJoinStyle.RoundJoin,
+            )
+        )
         painter.setBrush(QColor(15, 23, 42, 210))
         painter.drawPolygon(head_poly)
 
@@ -614,6 +807,14 @@ class MultiScreenHudManager:
     def show_subtitle(self, text: str) -> None:
         for ov in self._overlays:
             ov.set_subtitle(text)
+
+    def update_ai_cursor(self, vx: int, vy: int, label: str = "", kind: str = "move") -> None:
+        for ov in self._overlays:
+            ov.update_ai_cursor_virtual(vx, vy, label=label, kind=kind)
+
+    def hide_ai_cursor(self) -> None:
+        for ov in self._overlays:
+            ov.hide_ai_cursor()
 
     def clear(self) -> None:
         self._state = "idle"
