@@ -199,14 +199,97 @@ def find_desktop_listview_hwnd() -> int:
     return 0
 
 
+def _find_topmost_large_external_window() -> Tuple[int, str]:
+    """按 Z-Order 查找最顶层可见且覆盖屏幕主体（>=480x320）的外部常规窗口，防止 pythonw 前台时误叠桌面红框！"""
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+        user32.EnumWindows.restype = wintypes.BOOL
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.IsIconic.argtypes = [wintypes.HWND]
+        user32.IsIconic.restype = wintypes.BOOL
+        user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        user32.GetWindowRect.restype = wintypes.BOOL
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.GetWindowLongW.restype = wintypes.LONG
+        dwmapi.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+        dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        found: List[Tuple[int, str]] = []
+
+        def _cb(hwnd, _lp):
+            if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+                return True
+            cloaked = wintypes.DWORD(0)
+            if dwmapi.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked)) == 0 and cloaked.value:
+                return True
+            ex = int(user32.GetWindowLongW(hwnd, -20)) & 0xFFFFFFFF
+            if ex & 0x00000080:  # WS_EX_TOOLWINDOW
+                return True
+            if user32.GetWindowTextLengthW(hwnd) <= 0:
+                return True
+            cls = _get_hwnd_class_name(int(hwnd))
+            if cls in ("progman", "workerw", "shell_traywnd", "shell_secondarytraywnd"):
+                return True
+            rc = wintypes.RECT()
+            if not user32.GetWindowRect(hwnd, ctypes.byref(rc)):
+                return True
+            if (rc.right - rc.left) < 480 or (rc.bottom - rc.top) < 320:
+                return True
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            pname = ""
+            if pid.value:
+                h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+                if h:
+                    try:
+                        buf = ctypes.create_unicode_buffer(512)
+                        sz = wintypes.DWORD(512)
+                        if kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(sz)):
+                            pname = os.path.basename(buf.value)
+                    finally:
+                        kernel32.CloseHandle(h)
+            if pname.lower().startswith("python"):
+                return True
+            found.append((int(hwnd), pname))
+            return False
+
+        user32.EnumWindows(WNDENUMPROC(_cb), 0)
+        if found:
+            return found[0]
+    except Exception:
+        pass
+    return 0, ""
+
+
 def _should_supplement_desktop_icons(hwnd: int, proc_name: str) -> bool:
-    """前台处于桌面、任务栏或自家光球浮窗时，补扫桌面图标层避免 QQ/Chrome/微信 漏标序号。"""
+    """前台处于桌面或任务栏时补扫桌面图标层；若自家光球暂处前台但背后正开着全屏/大应用（如画图），绝不叠加桌面红框！"""
     cls = _get_hwnd_class_name(hwnd)
     if cls in ("progman", "workerw", "shell_traywnd", "shell_secondarytraywnd", ""):
         return True
     p_low = (proc_name or "").lower()
     if p_low.startswith("python"):
-        return True
+        top_hwnd, _ = _find_topmost_large_external_window()
+        return top_hwnd == 0
     return False
 
 
@@ -642,6 +725,13 @@ def _run_worker_main() -> int:
                 target_hwnd = req_hwnd if req_hwnd else fg_hwnd
                 proc_name = str(msg.get("process_name") or fg_proc)
 
+                # 若当前前台暂为自家光球（pythonw）且背后正覆盖着大应用窗口（如画图/Chrome），直接转扫该真实应用窗口！
+                if proc_name.lower().startswith("python"):
+                    under_hwnd, under_proc = _find_topmost_large_external_window()
+                    if under_hwnd:
+                        target_hwnd = under_hwnd
+                        proc_name = under_proc or proc_name
+
                 try:
                     elems = scanner.scan_hwnd(target_hwnd, max_depth=max_depth, max_nodes=max_nodes)
                     if not elems and backend == "win32_com":
@@ -799,7 +889,10 @@ class UIAWorkerClient:
         self._ready_event.clear()
 
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        cmd = [sys.executable, os.path.abspath(__file__), "--worker"]
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable, "--uia-worker"]
+        else:
+            cmd = [sys.executable, os.path.abspath(__file__), "--worker"]
         self._proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,

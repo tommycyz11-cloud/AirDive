@@ -17,7 +17,10 @@ import sys
 import threading
 from typing import List, Optional, Tuple
 
-_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if getattr(sys, "frozen", False):
+    _PROJECT_ROOT = Path(sys.executable).resolve().parent
+else:
+    _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
@@ -27,9 +30,10 @@ from app.core.dpi import enable_per_monitor_dpi_v2, enum_monitors  # noqa: E402
 enable_per_monitor_dpi_v2()
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal  # noqa: E402
-from PySide6.QtWidgets import QApplication  # noqa: E402
+from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap, QRadialGradient  # noqa: E402
+from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon  # noqa: E402
 
-from app.agent.model_client import ModelConfig  # noqa: E402
+from app.agent.model_client import ModelConfig, strip_model_display  # noqa: E402
 from app.agent.orchestrator import AgentOrchestrator  # noqa: E402
 from app.execution.safety_hook_worker import SafetyGuardClient  # noqa: E402
 from app.execution.win32_input import (  # noqa: E402
@@ -39,10 +43,16 @@ from app.execution.win32_input import (  # noqa: E402
     has_open_popup_menu,
     is_normal_app_window,
 )
+from app.perception.capture import enum_visible_windows  # noqa: E402
 from app.ui.confirm_popup import ConfirmPopup  # noqa: E402
 from app.ui.hud_overlay import MultiScreenHudManager  # noqa: E402
+from app.ui.icons import get_icon  # noqa: E402
+from app.ui.ink_mist_orb import InkMistOrbEngine  # noqa: E402
 from app.ui.orb_widget import APP_DISPLAY_NAME, CloseConfirmDialog, OrbAssistantWindow  # noqa: E402
+from app.ui.onboarding import OnboardingWizardWindow  # noqa: E402
+from app.ui.region_selector import RegionSelectorOverlay  # noqa: E402
 from app.ui.settings_dialog import ModelSettingsDialog  # noqa: E402
+from app.ui.theme import build_theme_palette, resolve_ui_lang, tr  # noqa: E402
 from app.voice.voice_session import VoiceSessionManager  # noqa: E402
 
 
@@ -125,11 +135,16 @@ class SkydiveDesktopApp(QObject):
             on_finished=lambda ok, msg, is_ans: self._bridge.agent_finished.emit(ok, msg, is_ans),
         )
 
-        # 4. 多屏 HUD + 类 ChatGPT 悬浮光体球 + 高风险确认弹窗
+        # 4. 多屏 HUD + 类 ChatGPT 悬浮光体球 + 高风险确认弹窗 + 系统托盘常驻入口（绝不丢球/成僵尸进程）
         self._hud = MultiScreenHudManager()
+        self._region_selector = RegionSelectorOverlay()
+        self._focus_region: Optional[Tuple[Tuple[int, int, int, int], object]] = None
         self._bar = OrbAssistantWindow(speaker_enabled=self._model_config.voice_speaker_enabled)
+        self._apply_appearance_from_config(self._model_config)
         self._confirm = ConfirmPopup()
         self._settings_dlg: Optional[ModelSettingsDialog] = None
+        self._onboarding_dlg: Optional[OnboardingWizardWindow] = None
+        self._tray: Optional[QSystemTrayIcon] = self._build_tray_icon()
 
         # 5. 双引擎实时语音对话控制器（v3.6 本地 CPU SenseVoice-Small 20ms + 随时插话 + 开口预抓屏）
         self._voice = VoiceSessionManager(
@@ -142,22 +157,84 @@ class SkydiveDesktopApp(QObject):
             on_speech_start=self._orchestrator.trigger_pre_capture,
             is_keyboard_typing=self._bar.is_keyboard_typing,
             is_waiting_for_answer=lambda: self._orchestrator.is_waiting_for_answer,
+            has_focus_region=lambda: self._focus_region is not None,
             get_task_context=lambda: (
                 self._orchestrator.is_running,
                 self._orchestrator.is_paused,
                 self._orchestrator.current_goal,
                 self._orchestrator.last_step_narration,
+                self._orchestrator.is_physically_acting,
             ),
+            get_screen_context=self._get_voice_screen_context,
         )
 
         self._wire_signals()
+
+    def _build_tray_icon(self) -> Optional[QSystemTrayIcon]:
+        """在 Windows 右下角系统托盘创建单色墨雾球图标与 Lucide 矢量菜单（零 Emoji，绝不成僵尸后台）。"""
+        try:
+            if not QSystemTrayIcon.isSystemTrayAvailable():
+                return None
+            img, _ = InkMistOrbEngine(resolution=64).step(0.033, "idle", 0.0)
+            pix = QPixmap.fromImage(img)
+
+            tray = QSystemTrayIcon(QIcon(pix), self._app)
+            tray.setToolTip(f"{APP_DISPLAY_NAME}（点击唤回墨雾球 · 右键菜单）")
+            menu = QMenu()
+            menu.setStyleSheet(
+                """
+                QMenu {
+                    background-color: #FFFFFF;
+                    color: #111111;
+                    border: 1px solid rgba(0, 0, 0, 0.10);
+                    border-radius: 10px;
+                    padding: 4px;
+                    font-family: 'Microsoft YaHei UI', 'Segoe UI';
+                    font-size: 12px;
+                }
+                QMenu::item { padding: 6px 14px; border-radius: 7px; }
+                QMenu::item:selected { background-color: #F4F4F5; color: #111111; }
+                """
+            )
+            act_show = QAction(get_icon("crosshair", "#111111", 14), "唤回墨雾球到屏幕居中", menu)
+            act_show.triggered.connect(self._bar.recenter_on_primary_screen)
+            menu.addAction(act_show)
+
+            act_stop = QAction(get_icon("square", "#111111", 14), "紧急停止当前任务", menu)
+            act_stop.triggered.connect(self._on_manual_emergency_stop)
+            menu.addAction(act_stop)
+
+            act_cfg = QAction(get_icon("settings", "#111111", 14), "模型与语音设置", menu)
+            act_cfg.triggered.connect(self.open_settings_dialog)
+            menu.addAction(act_cfg)
+
+            menu.addSeparator()
+            act_quit = QAction(get_icon("x", "#111111", 14), f"彻底退出 {APP_DISPLAY_NAME}", menu)
+            act_quit.triggered.connect(self.shutdown)
+            menu.addAction(act_quit)
+
+            tray.setContextMenu(menu)
+            tray.activated.connect(
+                lambda reason: self._bar.recenter_on_primary_screen()
+                if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick)
+                else None
+            )
+            tray.show()
+            return tray
+        except Exception:
+            return None
 
     def _wire_signals(self) -> None:
         self._bar.command_submitted.connect(self._on_command_submitted)
         self._bar.mic_toggled.connect(self._on_mic_toggled)
         self._bar.speaker_toggled.connect(self._on_speaker_toggled)
         self._bar.pause_toggled.connect(self._on_pause_toggled)
+        self._bar.resume_requested.connect(self._on_resume_requested)
+        self._bar.select_region_requested.connect(self._on_select_region_requested)
+        self._bar.clear_region_requested.connect(self._clear_focus_region)
         self._bar.emergency_stop_clicked.connect(self._on_manual_emergency_stop)
+        self._region_selector.region_selected.connect(self._on_region_selected)
+        self._region_selector.selection_cancelled.connect(self._on_region_cancelled)
         self._bar.settings_requested.connect(self.open_settings_dialog)
         self._bar.open_last_report_requested.connect(self._open_latest_report)
         self._bar.close_requested.connect(self._on_close_requested)
@@ -168,29 +245,91 @@ class SkydiveDesktopApp(QObject):
 
         self._app.aboutToQuit.connect(self._cleanup)
 
-    def launch(self) -> None:
+    def launch(self, *, skip_first_run_onboarding: bool = False) -> None:
         self._hud.show_all()
-        self._bar.show()
-        self._bar.raise_()
         self._fg_tracker.start()
 
-        hk = self._safety_status.hotkey or "双击 Esc"
         has_key = bool(self._model_config.api_key.strip())
-        if has_key:
-            p_tag = (
-                f" · 思考:{self._model_config.planner_provider}"
-                if self._model_config.planner_enabled and self._model_config.planner_provider not in ("", "same")
-                else ""
-            )
-            asr_tag = " · 本地20ms语音" if self._voice.has_local_asr else ""
-            tip = f"v3.6 全双工就绪{asr_tag}{p_tag} · 单击开麦 · 长按打字（急停：{hk}）"
-        else:
-            tip = "v3.6 已就绪 · 长按光球点右下 ⚙ 配 Key"
-        self._bar.show_action_status("idle", tip, auto_hide_ms=5500)
         # 客户端启动即静默预加载本地 SenseVoice-Small int8 + 预热视觉连接池（首次开麦零等待）
         self._voice.preload_local_asr()
         if has_key:
             threading.Thread(target=self._orchestrator.prewarm_client, daemon=True, name="startup_prewarm").start()
+
+        # 首次启动（面向打包 exe 分发）：进入 3 屏交互式动画引导，完成后小球出现在上方并跳转完整设置页面
+        if (not skip_first_run_onboarding) and (not self._model_config.onboarding_completed):
+            self.open_onboarding_wizard()
+            # 趁用户看第 1 屏动画引导时后台静默预建设置中心，引导结束点「下一步」即可 0ms 秒弹 macOS 动画！
+            QTimer.singleShot(700, self._prewarm_settings_window)
+            return
+
+        # 每次启动统一默认定位在屏幕正上方中间（紧贴摄像头下方）
+        self._bar.position_top_center()
+        ui_lang = resolve_ui_lang(self._model_config.ui_language)
+        model_disp = strip_model_display(self._model_config.model)
+        is_local_ep = self._model_config.base_url.strip().startswith(("http://127.0.0.1", "http://localhost"))
+        if (has_key or is_local_ep) and model_disp:
+            tip = f"Ready ({model_disp})" if ui_lang == "en" else f"已就绪（{model_disp}）"
+        else:
+            tip = "Ready (No Model)" if ui_lang == "en" else "已就绪（未配置模型）"
+        self._bar.show_action_status("ready", tip, auto_hide_ms=4500)
+        # 空闲 500ms 后后台静默预热常驻控制中心与统计数据，点齿轮时 <15ms 秒弹 macOS 弹性打开动画！
+        QTimer.singleShot(500, self._prewarm_settings_window)
+
+    def open_onboarding_wizard(self) -> None:
+        if self._onboarding_dlg is not None and self._onboarding_dlg.isVisible():
+            self._onboarding_dlg.raise_()
+            self._onboarding_dlg.activateWindow()
+            return
+        wiz = OnboardingWizardWindow(self._model_config, parent=None)
+        wiz.onboarding_completed.connect(self._on_onboarding_completed)
+        wiz.finished.connect(self._on_onboarding_closed)
+        self._onboarding_dlg = wiz
+        wiz.show()
+        wiz.raise_()
+        wiz.activateWindow()
+
+    def _on_onboarding_completed(self, cfg: ModelConfig) -> None:
+        self._model_config = cfg
+        cfg.onboarding_completed = True
+        cfg.save(self._config_path)
+        self._orchestrator.update_model_config(cfg)
+        self._voice.update_model_config(cfg)
+        self._apply_appearance_from_config(cfg)
+        # 引导结束：墨雾小球出现在屏幕上方待命，同时丝滑打开完整控制中心设置页面
+        self._bar.position_top_center()
+        QTimer.singleShot(140, self.open_settings_dialog)
+
+    def _on_onboarding_closed(self, _res: int = 0) -> None:
+        self._onboarding_dlg = None
+        if not self._bar.isVisible():
+            self._bar.position_top_center()
+
+    def _on_replay_onboarding(self) -> None:
+        if self._settings_dlg is not None:
+            try:
+                self._settings_dlg.close()
+            except Exception:
+                pass
+        self.open_onboarding_wizard()
+
+    def _get_voice_screen_context(self) -> Tuple[str, str, str]:
+        """供语音引擎做 0ms 上下文同音纠错：返回 (当前外部前台进程, 前台标题, 跨任务记忆简摘)。"""
+        from app.agent.verifier import _read_foreground_info
+
+        try:
+            _hwnd, title, proc, _rect = _read_foreground_info()
+            if proc.lower() in ("python.exe", "pythonw.exe") and self._last_external_hwnd:
+                import ctypes
+
+                ln = ctypes.windll.user32.GetWindowTextLengthW(self._last_external_hwnd)
+                if ln > 0:
+                    buf = ctypes.create_unicode_buffer(ln + 1)
+                    ctypes.windll.user32.GetWindowTextW(self._last_external_hwnd, buf, ln + 1)
+                    title = buf.value
+            mem_hint = self._orchestrator.memory.to_compact_index_block(max_facts=3, max_pages=2)
+            return proc, title, mem_hint
+        except Exception:
+            return "", "", ""
 
     def _poll_external_foreground(self) -> None:
         """每 250ms 轻量记录最近一次活跃的外部常规应用窗口，方便提交指令或点确认后秒还焦点。"""
@@ -203,7 +342,9 @@ class SkydiveDesktopApp(QObject):
     def _restore_external_focus(self) -> bool:
         """若当前前台仍停留在悬浮条/确认窗（pythonw），自动把焦点还给用户刚在操作的外部窗口。
 
-        注意：若桌面正开着右键菜单/级联子菜单，绝不抢夺焦点以免把右键菜单误关！
+        v3.17 增强：若长时间空闲或刚关闭设置导致 `_last_external_hwnd` 失效/为空，
+        自动按真实 Z-Order 查找最顶层可见的常规外部应用窗口（如画图/Chrome）并归还焦点，
+        彻底根治语音启动时前台停在 SkydiveDesktopFloatingBar 导致快捷键打空、画图模式未激活与桌面红框叠加！
         """
         fg = get_foreground_hwnd()
         if fg and get_window_pid(fg) != self._self_pid:
@@ -212,7 +353,18 @@ class SkydiveDesktopApp(QObject):
             return False
         target = self._last_external_hwnd
         if target and is_normal_app_window(target):
-            return activate_window(target, wait_ms=40)
+            return activate_window(target, wait_ms=45)
+        try:
+            for win in enum_visible_windows(exclude_own_pid=True, include_untitled=False):
+                if (win.title or "").strip().lower() == "program manager":
+                    continue
+                if (win.rect[2] - win.rect[0]) < 240 or (win.rect[3] - win.rect[1]) < 160:
+                    continue
+                if is_normal_app_window(win.hwnd):
+                    self._last_external_hwnd = win.hwnd
+                    return activate_window(win.hwnd, wait_ms=45)
+        except Exception:
+            pass
         return False
 
     def _clear_startup_subtitle(self) -> None:
@@ -221,12 +373,19 @@ class SkydiveDesktopApp(QObject):
 
     def _set_ui_state(self, state: str, subtitle: Optional[str] = None) -> None:
         self._active_state = state
-        self._hud.set_state(state)
-        is_op = self._orchestrator.is_running and state in ("thinking", "acting", "paused", "confirm")
-        self._bar.set_state(state, ai_operating=is_op)
+        is_op = self._orchestrator.is_running and state in ("thinking", "acting", "paused", "confirm", "reconnecting")
+        # 全屏光晕严格遵循：仅执行桌面任务时柔和浅蓝光晕，急停时红色光晕，无任务/暂停/纯聊天时屏幕彻底干净！
+        if state == "stopped":
+            hud_st = "stopped"
+        elif self._orchestrator.is_running and state in ("thinking", "acting", "confirm", "reconnecting"):
+            hud_st = "acting"
+        else:
+            hud_st = "idle"
+        self._hud.set_state(hud_st)
+        orb_st = "thinking" if state == "reconnecting" else ("stopped" if state == "error" else state)
+        self._bar.set_state(orb_st, ai_operating=is_op)
         if subtitle is not None:
-            # 实时进度直接呈现在光体球正下方（清晰告知正在做什么，不堆在底部遥远角落）
-            auto_ms = 5500 if state in ("idle", "stopped") else 0
+            auto_ms = 5500 if state in ("idle", "stopped", "error", "reconnecting") else 0
             self._bar.show_action_status(state, subtitle, auto_hide_ms=auto_ms)
             self._hud.show_subtitle("")
 
@@ -244,23 +403,62 @@ class SkydiveDesktopApp(QObject):
         timer.start(delay_ms)
         self._demo_timers.append(timer)
 
-    # ── 模型设置弹窗 ───────────────────────────────────────────────────────
+    # ── 完整客户端控制中心页面（非模态正常桌面窗口） ────────────────────────
+
+    def _apply_appearance_from_config(self, cfg: ModelConfig) -> None:
+        pal = build_theme_palette(
+            theme_bg=cfg.theme_bg,
+            theme_fg=cfg.theme_fg,
+            theme_accent=cfg.theme_accent,
+            theme_contrast=cfg.theme_contrast,
+            ui_font_family=cfg.ui_font_family,
+            ui_font_size=cfg.ui_font_size,
+        )
+        self._bar.apply_appearance(pal, cfg.ui_language)
+
+    def _prewarm_settings_window(self) -> None:
+        """后台静默预建并缓存控制中心实例（常驻隐藏，关闭不销毁），彻底消除打开设置等待数秒的卡顿。"""
+        if self._settings_dlg is not None:
+            return
+        dlg = ModelSettingsDialog(
+            self._model_config,
+            parent=None,
+            project_root=str(_PROJECT_ROOT),
+            on_preview_voice=self._voice.preview_tts_voice,
+            on_stop_preview_voice=self._voice.stop_preview_tts,
+        )
+        dlg._keep_cached_on_close = True
+        dlg.config_saved.connect(self._on_model_config_saved)
+        dlg.appearance_changed.connect(self._apply_appearance_from_config)
+        dlg.replay_onboarding_requested.connect(self._on_replay_onboarding)
+        dlg.ensurePolished()
+        dlg.prewarm_background_data()
+        self._settings_dlg = dlg
 
     def open_settings_dialog(self) -> None:
         self._safety.disarm()
-        dlg = ModelSettingsDialog(self._model_config, parent=self._bar)
-        dlg.config_saved.connect(self._on_model_config_saved)
-        self._settings_dlg = dlg
-        dlg.exec()
-        self._settings_dlg = None
+        anchor = self._bar.get_settings_anchor_global() if self._bar.isVisible() else None
+        if self._settings_dlg is None:
+            self._prewarm_settings_window()
+        dlg = self._settings_dlg
+        assert dlg is not None
+        if dlg.isVisible():
+            dlg.showNormal()
+            dlg.raise_()
+            dlg.activateWindow()
+            return
+        dlg.sync_from_config(self._model_config)
+        dlg.show_with_macos_animation(origin_global=anchor)
 
     def _on_model_config_saved(self, cfg: ModelConfig) -> None:
         self._model_config = cfg
         cfg.save(self._config_path)
         self._orchestrator.update_model_config(cfg)
         self._voice.update_model_config(cfg)
+        self._bar.set_speaker_enabled(bool(cfg.voice_speaker_enabled))
+        self._apply_appearance_from_config(cfg)
         self._bar.show_action_status(
-            "idle", f"✅ 配置已保存：{cfg.provider}/{cfg.model}", auto_hide_ms=4000
+            "idle", f"配置已更新：{cfg.provider}/{cfg.model}", auto_hide_ms=3200
         )
 
     # ── 光体球语音 / 声音 / 报告交互回调 ───────────────────────────────────
@@ -283,14 +481,21 @@ class SkydiveDesktopApp(QObject):
         self._bar.set_audio_level(level)
 
     def _on_voice_state(self, state: str, msg: str) -> None:
-        # 桌面任务执行中时不让语音 idle/listening 覆盖光球的绿色执行态；纯对话绝不浮现“暂停/急停”条
+        # 桌面任务执行中时不让语音 idle/listening 覆盖光球执行态；纯对话不浮现“暂停/急停”条
+        orb_st = "thinking" if state == "reconnecting" else ("stopped" if state == "error" else state)
         if not self._orchestrator.is_running:
-            self._bar.set_state(state, ai_operating=False)
+            self._bar.set_state(orb_st, ai_operating=False)
         elif state == "speaking":
             self._bar.set_state("speaking", ai_operating=True)
         if msg:
-            auto_ms = 4000 if state in ("idle", "listening") else 0
+            auto_ms = (
+                5000
+                if state in ("reconnecting", "error")
+                else (3200 if state in ("idle", "listening") else 0)
+            )
             self._bar.show_action_status(state, msg, auto_hide_ms=auto_ms)
+        elif state in ("idle", "listening") and not self._orchestrator.is_running:
+            self._bar.show_action_status(state, "", auto_hide_ms=0)
 
     def _on_voice_intent(
         self,
@@ -301,7 +506,15 @@ class SkydiveDesktopApp(QObject):
         show_card: bool,
         answer_text: str,
     ) -> None:
-        """Skydive 总指挥路由：支持真问答接回、三分类中途纠偏（REFINE/UNDO/REPLACE_GOAL）与问答卡片。"""
+        """Skydive 总指挥路由：支持自退出、真问答接回、三分类中途纠偏（REFINE/UNDO/REPLACE_GOAL）与按需文字框。"""
+        if intent == "quit_app":
+            self._cancel_demo_timers()
+            self._confirm.hide()
+            self._orchestrator.stop()
+            self._hud.clear()
+            QTimer.singleShot(120, self.shutdown)
+            return
+
         if intent == "stop":
             self._on_manual_emergency_stop()
             return
@@ -311,21 +524,23 @@ class SkydiveDesktopApp(QObject):
             ans_txt = (transcript or task_text).strip()
             if ans_txt:
                 self._bar.hide_answer_card()
+                self._restore_external_focus()
                 res = self._orchestrator.inject_correction(ans_txt, source="voice", grace_ms=self.GRACE_PERIOD_MS)
                 if res == "stopped":
                     self._on_manual_emergency_stop()
                 else:
-                    self._set_ui_state("thinking", f"💬 收到回答「{ans_txt[:20]}」→ 继续执行")
+                    self._set_ui_state("thinking", "Thinking...")
                 return
 
         if intent == "chat":
             if show_card and answer_text:
-                self._bar.show_answer_card("💬 回答", answer_text)
-            if reply:
-                self._bar.show_action_status("speaking", f"💬 {reply[:34]}", auto_hide_ms=5000)
+                self._bar.show_answer_card("", answer_text)
+            if transcript:
+                self._bar.show_action_status("listening", transcript[:30], auto_hide_ms=2600)
             return
         if intent == "steer":
             if self._orchestrator.is_running:
+                self._restore_external_focus()
                 res = self._orchestrator.inject_correction(
                     task_text or transcript,
                     source="voice",
@@ -334,36 +549,60 @@ class SkydiveDesktopApp(QObject):
                 )
                 if res == "stopped":
                     self._on_manual_emergency_stop()
-                elif res == "replace_goal":
-                    self._set_ui_state("thinking", f"🔄 已切换新目标：{(task_text or transcript)[:22]}")
-                elif res == "undo":
-                    self._set_ui_state("thinking", f"↩ 正在回退修正：{(transcript or task_text)[:20]}")
                 else:
-                    heard = (transcript or task_text)[:20]
-                    self._set_ui_state("thinking", f"🎙 听到「{heard}」→ 正在调整")
+                    self._set_ui_state("thinking", "Thinking...")
                 return
             intent = "run_task"
 
         if intent == "run_task" and task_text.strip():
             if self._orchestrator.is_running:
-                res = self._orchestrator.inject_correction(
+                self._restore_external_focus()
+                self._orchestrator.inject_correction(
                     task_text,
                     source="voice",
                     grace_ms=self.GRACE_PERIOD_MS,
                     hint_steer_type=self._voice.last_steer_type,
                 )
-                if res == "replace_goal":
-                    self._set_ui_state("thinking", f"🔄 已切换新目标：{task_text[:22]}")
-                else:
-                    heard = (transcript or task_text)[:20]
-                    self._set_ui_state("thinking", f"🎙 听到「{heard}」→ 已追加")
+                self._set_ui_state("thinking", "Thinking...")
                 return
             self._cancel_demo_timers()
             self._confirm.hide()
+            self._bar.set_resume_available(False)
+            focus_payload = self._consume_focus_region_for_task()
+            self._restore_external_focus()
             self._safety.arm(grace_ms=self.GRACE_PERIOD_MS)
-            heard = (transcript or task_text)[:22]
-            self._set_ui_state("thinking", f"🎙 听到「{heard}」→ 开始执行")
-            self._orchestrator.start_task(task_text.strip(), max_steps=30)
+            self._set_ui_state("thinking", "Thinking...")
+            self._orchestrator.start_task(task_text.strip(), max_steps=30, focus_region=focus_payload)
+
+    # ── 右键圆球「框选屏幕区域」视觉聚焦交互 ──────────────────────────────
+
+    def _on_select_region_requested(self) -> None:
+        self._safety.disarm()
+        lang = resolve_ui_lang(self._model_config.ui_language)
+        self._region_selector.begin_selection(lang=lang)
+
+    def _on_region_selected(self, rect_xywh, crop_img) -> None:
+        self._focus_region = (rect_xywh, crop_img)
+        lang = resolve_ui_lang(self._model_config.ui_language)
+        self._hud.set_focus_region(rect_xywh, label=("Focus" if lang == "en" else "重点框选"))
+        self._bar.set_focus_region_active(True)
+        self._bar.show_action_status("focus", tr("pill_region_ready", lang), auto_hide_ms=0)
+
+    def _on_region_cancelled(self) -> None:
+        pass
+
+    def _clear_focus_region(self) -> None:
+        self._focus_region = None
+        self._hud.clear_focus_region()
+        self._bar.set_focus_region_active(False)
+        if not self._orchestrator.is_running:
+            self._bar.show_action_status("idle", "", auto_hide_ms=0)
+
+    def _consume_focus_region_for_task(self):
+        payload = self._focus_region
+        self._focus_region = None
+        self._bar.set_focus_region_active(False)
+        return payload
 
     def _open_latest_report(self) -> None:
         trace_dir = _PROJECT_ROOT / "trace"
@@ -393,7 +632,8 @@ class SkydiveDesktopApp(QObject):
             res = self._orchestrator.inject_correction(cmd, source="keyboard", grace_ms=self.GRACE_PERIOD_MS)
             if res == "stopped":
                 self._hud.clear()
-                self._set_ui_state("stopped", "⏹ 已收到语音/文字停止指令，任务立即中止")
+                self._bar.set_resume_available(self._orchestrator.has_resumable_task)
+                self._set_ui_state("stopped", "已中止（点右下角继续）")
             elif res == "answered":
                 self._bar.hide_answer_card()
                 self._set_ui_state("thinking", f"💬 已收到您的回答，继续执行：{cmd[:22]}")
@@ -414,22 +654,36 @@ class SkydiveDesktopApp(QObject):
 
         self._cancel_demo_timers()
         self._confirm.hide()
+        self._bar.set_resume_available(False)
+        focus_payload = self._consume_focus_region_for_task()
         self._restore_external_focus()
         self._safety.arm(grace_ms=self.GRACE_PERIOD_MS)
-        self._orchestrator.start_task(cmd, max_steps=30)
+        self._orchestrator.start_task(cmd, max_steps=30, focus_region=focus_payload)
 
     def _on_pause_toggled(self, paused: bool) -> None:
         if paused:
             self._cancel_demo_timers()
             self._orchestrator.pause()
-            self._set_ui_state("paused", "⏸ 已暂停（随时可点击继续或输入纠偏指令）")
+            self._bar.set_resume_available(True)
+            self._set_ui_state("paused", "已暂停（点右下角继续）")
         else:
+            self._on_resume_requested()
+
+    def _on_resume_requested(self) -> None:
+        """点击圆球右下角「继续」按钮：若处于暂停态则直接恢复，若已终止则无缝续跑刚才中止的任务！"""
+        self._bar.set_resume_available(False)
+        if self._orchestrator.is_running and self._orchestrator.is_paused:
             self._restore_external_focus()
             self._orchestrator.resume(grace_ms=self.GRACE_PERIOD_MS, extend_steps=True)
-            self._set_ui_state(
-                "acting",
-                f"▶ 已恢复执行（已开启 {self.GRACE_PERIOD_MS}ms 手部离开宽限期）",
-            )
+            self._set_ui_state("acting", "继续执行")
+            return
+        if self._orchestrator.has_stopped_task:
+            self._cancel_demo_timers()
+            self._confirm.hide()
+            self._restore_external_focus()
+            self._safety.arm(grace_ms=self.GRACE_PERIOD_MS)
+            self._set_ui_state("thinking", "Thinking...")
+            self._orchestrator.resume_stopped_task(max_steps=30)
 
     def _on_manual_emergency_stop(self) -> None:
         self._cancel_demo_timers()
@@ -437,7 +691,8 @@ class SkydiveDesktopApp(QObject):
         self._voice.stop_speaking()
         self._orchestrator.stop()
         self._hud.clear()
-        self._set_ui_state("stopped", "⏹ 已手动触发急停，所有动作已立即中止并释放键鼠")
+        self._bar.set_resume_available(self._orchestrator.has_resumable_task)
+        self._set_ui_state("stopped", "已触发急停")
 
     # ── 安全守卫与编排器桥接回调（主线程） ─────────────────────────────────
 
@@ -447,16 +702,17 @@ class SkydiveDesktopApp(QObject):
         self._voice.stop_speaking()
         self._orchestrator.stop()
         self._hud.clear()
-        src = str(msg.get("source", "hotkey"))
-        self._set_ui_state("stopped", f"⏹ 触发系统级急停（来源：{src}），已释放所有修饰键")
+        self._bar.set_resume_available(self._orchestrator.has_resumable_task)
+        self._set_ui_state("stopped", "已触发急停")
 
     def _on_safety_yield(self, msg: dict) -> None:
         self._cancel_demo_timers()
         self._orchestrator.pause()
         self._hud.hide_ai_cursor()
+        self._bar.set_resume_available(True)
         ev = str(msg.get("event", "YIELD"))
         kind = "鼠标移动" if ev == "YIELD_MOUSE" else "键盘输入"
-        self._set_ui_state("paused", f"🖐 检测到真人{kind}，已自动让权暂停")
+        self._set_ui_state("paused", f"检测到真人{kind}，已自动暂停")
 
     def _on_agent_state(self, state: str, subtitle: str) -> None:
         self._set_ui_state(state, subtitle)
@@ -496,15 +752,27 @@ class SkydiveDesktopApp(QObject):
     def _on_agent_finished(self, ok: bool, msg: str, is_answer: bool) -> None:
         self._confirm.hide()
         self._hud.hide_ai_cursor()
+        self._hud.clear_focus_region()
         if ok:
-            self._set_ui_state("idle", f"✅ {msg[:36]}")
-            if is_answer and msg:
-                self._bar.show_answer_card("📋 查询结果", msg)
-            if self._voice.is_speaker_enabled and msg:
-                # 播报保持精炼（<=42字），减少冗长占麦并支持随时插话打断
-                self._voice.speak(msg[:42])
-        elif self._active_state != "stopped":
-            self._set_ui_state("idle", f"ℹ️ {msg[:36]}")
+            self._bar.set_resume_available(False)
+            self._orchestrator.clear_stopped_task()
+            clean_msg = (msg or "").strip()
+            # 三层信息严格分层：
+            # 1) 球下小胶囊：只展示极简状态（<=14字），绝不塞大段解释
+            # 2) 大文字框：凡稍长或需解释/查资料（is_answer 或 >=22字或换行）一律弹可自由拖动大框
+            # 3) 语音播报：比小胶囊多、比大文字框少（自然精炼口语 <=44字按标点收口）
+            show_big = bool(clean_msg) and (is_answer or len(clean_msg) >= 22 or ("\n" in clean_msg))
+            pill_txt = "已完成" if (show_big or len(clean_msg) > 16) else (clean_msg or "已完成")
+            self._set_ui_state("idle", pill_txt)
+            if show_big:
+                self._bar.show_answer_card("", clean_msg)
+            if self._voice.is_speaker_enabled and clean_msg:
+                from app.voice.voice_session import _summarize_spoken_reply
+
+                spoken = _summarize_spoken_reply(clean_msg, max_chars=44)
+                self._voice.speak(spoken)
+        elif self._active_state not in ("stopped", "error"):
+            self._set_ui_state("error", msg[:42] if msg else "任务未完成")
 
     # ── 高风险确认弹窗回调 ─────────────────────────────────────────────────
 
@@ -558,23 +826,22 @@ class SkydiveDesktopApp(QObject):
         excluded_ok = all(ov.capture_excluded for ov in self._hud.overlays)
         wda_tag = "防自拍生效" if excluded_ok else "WDA 待确认"
 
-        self._set_ui_state("thinking", f"✨ [演示 1/3] 感知画面中（{wda_tag}）")
+        self._set_ui_state("thinking", "Thinking...")
 
         def _step2() -> None:
-            self._set_ui_state("acting", "🖱 [演示 2/3] 大号发光 AI 光标滑行并点击")
-            self._hud.show_highlight(target_rect, "示例目标按钮", mode="act")
-            self._hud.update_ai_cursor(cx - 120, cy + 50, label="滑向目标", kind="move")
-            self._hud.update_ai_cursor(cx - 50, cy + 18, label="滑向目标", kind="move")
-            self._hud.update_ai_cursor(cx, cy, label="点击示例目标", kind="click")
+            self._set_ui_state("acting", "点击示例目标")
+            for k in range(1, 9):
+                t = k / 8.0
+                self._hud.update_ai_cursor(int(cx - 140 * (1 - t)), int(cy + 60 * (1 - t)), kind="move")
+            self._hud.update_ai_cursor(cx, cy, kind="click")
 
         def _step3() -> None:
-            self._set_ui_state("acting", "⌨ [演示 3/3] 正在输入文字并展示独立问答框")
-            self._hud.update_ai_cursor(cx, cy, label="输入：你好 Skydive", kind="typing")
-            self._bar.show_answer_card("💬 独立问答演示", "所有提问与查询结果都会在这里以独立可复制文字框清晰呈现。")
+            self._set_ui_state("acting", "展示查询结果文字框")
+            self._bar.show_answer_card("", "仅当查资料需要反馈或回答较长文字时，才会弹出这个浅灰白文字框，点击右上角即可关闭。")
 
         def _step4() -> None:
             self._bar.hide_answer_card()
-            self._set_ui_state("idle", "✅ 视觉演示完成")
+            self._set_ui_state("idle", "视觉演示完成")
             self._finish_demo()
 
         self._schedule_demo(1100, _step2)
@@ -610,8 +877,29 @@ class SkydiveDesktopApp(QObject):
         self._orchestrator.stop(wait=True, timeout=2.5)
         self._orchestrator.shutdown_pool()
         self._confirm.hide()
+        if self._onboarding_dlg is not None:
+            try:
+                self._onboarding_dlg.close()
+            except Exception:
+                pass
+            self._onboarding_dlg = None
+        if self._settings_dlg is not None:
+            try:
+                self._settings_dlg._force_real_close = True
+                self._settings_dlg.close()
+            except Exception:
+                pass
+            self._settings_dlg = None
         self._hud.close_all()
+        self._region_selector.hide()
+        self._region_selector.close()
+        self._bar._allow_real_close = True
         self._bar.close()
+        if self._tray is not None:
+            try:
+                self._tray.hide()
+            except Exception:
+                pass
         self._safety.stop()
 
 
@@ -656,6 +944,18 @@ def acquire_single_instance_lock() -> bool:
 
 
 def main() -> int:
+    # PyInstaller 打包为 AirDive.exe 后，独立安全钩子与 UIA 扫描子进程通过本入口直接分派，不触发单实例锁与 Qt 初始化
+    if "--safety-hook-worker" in sys.argv:
+        from app.execution.safety_hook_worker import _run_worker_main as _run_safety_worker
+
+        idx = sys.argv.index("--safety-hook-worker")
+        px = float(sys.argv[idx + 1]) if idx + 1 < len(sys.argv) else 6.0
+        return _run_safety_worker(yield_px=px)
+    if "--uia-worker" in sys.argv:
+        from app.perception.uia_worker import _run_worker_main as _run_uia_worker
+
+        return _run_uia_worker()
+
     try:
         if not acquire_single_instance_lock():
             return 0

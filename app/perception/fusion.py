@@ -286,13 +286,16 @@ def render_som_image(
     origin_x: int = 0,
     origin_y: int = 0,
     draw_ruler: bool = True,
+    drawing_mode: bool = False,
     missed_click_virtual: Optional[Tuple[int, int]] = None,
+    banned_clicks_virtual: Optional[Sequence[Tuple[int, int]]] = None,
     target_max_edge: Optional[int] = None,
 ) -> Image.Image:
-    """先缩放到模型实际接收尺寸，再 1:1 像素锐利绘制 SoM 编号框 + 100~900 十字参考网线 + 上步点空洋红 ✕。
+    """先缩放到模型实际接收尺寸，再 1:1 像素锐利绘制 SoM 编号框 + 100~900（画图模式含 50 细格）十字参考网线 + 上步点空洋红 ✕。
 
-    关键改进（v3.5）：先缩图后标注，彻底消除原图画 15px 缩放后糊成 9px 的问题；
-    四边刻度与全屏锚点严格统一为 0~1000 整数坐标系（100, 200, ..., 900）。
+    关键改进（v3.5 / v3.16）：先缩图后标注，彻底消除原图画 15px 缩放后糊成 9px 的问题；
+    四边刻度与全屏锚点严格统一为 0~1000 整数坐标系（100..900）；画图模式下额外叠加 50/150/.../950 细网格，
+    将画布定位格距缩小一半，大幅降低多轮作画坐标漂移。
     """
     src_w, src_h = image.size
     if target_max_edge and target_max_edge > 0 and max(src_w, src_h) > target_max_edge:
@@ -309,10 +312,21 @@ def render_som_image(
     sx = img_w / float(max(1, src_w))
     sy = img_h / float(max(1, src_h))
 
-    # 1. 先叠一层超淡全屏 1px 100~900 半透明参考网线（500 中线微亮琥珀色）
+    # 1. 先叠一层超淡全屏 1px 100~900 半透明参考网线（500 中线微亮琥珀色；画图模式叠加 50/150/.../950 细虚线）
     if draw_ruler and img_w >= 400 and img_h >= 300:
         grid_layer = Image.new("RGBA", (img_w, img_h), (0, 0, 0, 0))
         gdraw = ImageDraw.Draw(grid_layer)
+        if drawing_mode:
+            sub_col = (100, 116, 139, 36)
+            for k in range(50, 1000, 100):
+                frac = k / 1000.0
+                tx = int(round(img_w * frac))
+                ty = int(round(img_h * frac))
+                # 轻盈虚线：不干扰看清细笔画，同时提供精确 50 格视觉锚点
+                for y_seg in range(0, img_h, 12):
+                    gdraw.line([(tx, y_seg), (tx, min(img_h, y_seg + 5))], fill=sub_col, width=1)
+                for x_seg in range(0, img_w, 12):
+                    gdraw.line([(x_seg, ty), (min(img_w, x_seg + 5), ty)], fill=sub_col, width=1)
         for i in range(1, 10):
             frac = i / 10.0
             tx = int(round(img_w * frac))
@@ -327,6 +341,7 @@ def render_som_image(
     # 1:1 最终像素空间直接绘制 14px 粗体白描边角标与 11px 锐利刻度，绝不再二次缩放变糊
     font = _load_label_font(size=14)
     ruler_font = _load_label_font(size=11)
+    sub_ruler_font = _load_label_font(size=9)
 
     palette = {
         "uia": (220, 38, 38),      # 鲜红
@@ -385,6 +400,27 @@ def render_som_image(
             draw.rectangle([1, ry1, tw + 6, ry1 + th + 4], fill=pill_bg)
             draw.text((3, ry1 + 2 - tb[1]), tag, fill=tick_col, font=ruler_font)
 
+        # 画图模式额外在顶边与左边标注 50/150/.../950 细刻度（柔和青灰底，绝不与 100..900 主刻度混淆）
+        if drawing_mode:
+            sub_tick_col = (148, 163, 184)
+            sub_pill_bg = (30, 41, 59)
+            for k in range(50, 1000, 100):
+                frac = k / 1000.0
+                tag = str(k)
+                tx = int(round(img_w * frac))
+                draw.line([(tx, 0), (tx, 6)], fill=sub_tick_col, width=1)
+                tb = draw.textbbox((0, 0), tag, font=sub_ruler_font)
+                tw, th = tb[2] - tb[0], tb[3] - tb[1]
+                rx1 = max(0, min(img_w - tw - 4, tx - (tw // 2) - 2))
+                draw.rectangle([rx1, 1, rx1 + tw + 4, th + 4], fill=sub_pill_bg)
+                draw.text((rx1 + 2, 2 - tb[1]), tag, fill=(226, 232, 240), font=sub_ruler_font)
+
+                ty = int(round(img_h * frac))
+                draw.line([(0, ty), (6, ty)], fill=sub_tick_col, width=1)
+                ry1 = max(0, min(img_h - th - 4, ty - (th // 2) - 2))
+                draw.rectangle([1, ry1, tw + 5, ry1 + th + 3], fill=sub_pill_bg)
+                draw.text((3, ry1 + 1 - tb[1]), tag, fill=(226, 232, 240), font=sub_ruler_font)
+
     # 3. 视觉闭环自纠：绘制“中心完全留空”的洋红空心准星环（绝不遮盖单选框/复选框/小图标本体像素！）
     if missed_click_virtual is not None:
         mx = int(round((missed_click_virtual[0] - origin_x) * sx))
@@ -404,6 +440,32 @@ def render_som_image(
                 (mx + r_in, my, mx + r_tick, my),
             ):
                 draw.line([(x1, y1), (x2, y2)], fill=(236, 72, 153), width=2)
+
+    # 4. v3.8.2 错误禁点区可视化（红圈外叉 + BAN 角标，中心 12px 保持留空方便模型看清刚点错的是什么图标！）
+    if banned_clicks_virtual:
+        ban_font = _load_label_font(size=10)
+        for bx_v, by_v in banned_clicks_virtual:
+            bx = int(round((bx_v - origin_x) * sx))
+            by = int(round((by_v - origin_y) * sy))
+            if 0 <= bx < img_w and 0 <= by < img_h:
+                r_ban = 18
+                r_hol = 12
+                draw.ellipse([bx - r_ban, by - r_ban, bx + r_ban, by + r_ban], outline=(255, 255, 255), width=4)
+                draw.ellipse([bx - r_ban, by - r_ban, bx + r_ban, by + r_ban], outline=(239, 68, 68), width=3)
+                # 四角外向红叉（不穿圆心）
+                for (dx, dy) in ((-1, -1), (1, -1), (-1, 1), (1, 1)):
+                    draw.line(
+                        [(bx + dx * r_hol, by + dy * r_hol), (bx + dx * (r_ban + 5), by + dy * (r_ban + 5))],
+                        fill=(239, 68, 68),
+                        width=3,
+                    )
+                tag = "BAN"
+                tb = draw.textbbox((0, 0), tag, font=ban_font)
+                tw, th = tb[2] - tb[0], tb[3] - tb[1]
+                tx = max(2, min(img_w - tw - 6, bx - tw // 2 - 2))
+                ty = max(2, by - r_ban - th - 5)
+                draw.rectangle([tx, ty, tx + tw + 4, ty + th + 3], fill=(220, 38, 38))
+                draw.text((tx + 2, ty + 1 - tb[1]), tag, fill=(255, 255, 255), font=ban_font)
 
     return canvas_rgb
 

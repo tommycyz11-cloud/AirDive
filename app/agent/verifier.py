@@ -23,7 +23,44 @@ from PIL import Image
 
 from app.execution.win32_input import ActionResult
 from app.perception.capture import enum_visible_windows
-from app.perception.settle import compute_local_patch_diff
+from app.perception.settle import compute_image_diff, compute_local_patch_diff
+
+
+def _compute_region_diff_and_changed_px(
+    img_before: Image.Image,
+    img_after: Image.Image,
+    origin_x: int,
+    origin_y: int,
+    rect_ltrb: Tuple[int, int, int, int],
+    *,
+    max_edge: int = 480,
+    pixel_delta_thresh: int = 18,
+) -> Tuple[float, int]:
+    """快速计算指定虚拟桌面矩形内的平均亮度差与显著变化像素数（<3ms，用于检测色板切换/工具高亮/极细落墨）。"""
+    w = min(img_before.width, img_after.width)
+    h = min(img_before.height, img_after.height)
+    l = max(0, rect_ltrb[0] - origin_x)
+    t = max(0, rect_ltrb[1] - origin_y)
+    r = min(w, rect_ltrb[2] - origin_x)
+    b = min(h, rect_ltrb[3] - origin_y)
+    if r - l < 8 or b - t < 8:
+        return 0.0, 0
+    ca = img_before.crop((l, t, r, b)).convert("L")
+    cb = img_after.crop((l, t, r, b)).convert("L")
+    cw, ch = ca.size
+    if max(cw, ch) > max_edge:
+        scale = max_edge / float(max(cw, ch))
+        nsz = (max(8, int(cw * scale)), max(8, int(ch * scale)))
+        ca = ca.resize(nsz, Image.Resampling.BILINEAR)
+        cb = cb.resize(nsz, Image.Resampling.BILINEAR)
+    from PIL import ImageChops
+
+    diff = ImageChops.difference(ca, cb)
+    hist = diff.histogram()
+    total = max(1, ca.size[0] * ca.size[1])
+    mean_diff = sum(v * c for v, c in enumerate(hist)) / (255.0 * total)
+    changed_px = sum(hist[pixel_delta_thresh:])
+    return mean_diff, changed_px
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -103,13 +140,16 @@ def _read_foreground_info() -> Tuple[int, str, str, Tuple[int, int, int, int]]:
 
 def capture_semantic_snapshot(focus_summary: str = "") -> SemanticSnapshot:
     hwnd, title, proc, rect_t = _read_foreground_info()
-    vis = frozenset(w.hwnd for w in enum_visible_windows())
+    # 包含无标题可见顶层窗（如 PPT OfficePLUS / WinForms 弹窗）并始终纳入 fg_hwnd，杜绝遮挡白名单漏判！
+    vis_set = {w.hwnd for w in enum_visible_windows(include_untitled=True)}
+    if hwnd:
+        vis_set.add(hwnd)
     return SemanticSnapshot(
         fg_hwnd=hwnd,
         fg_title=title,
         fg_process=proc,
         fg_rect=rect_t,
-        visible_hwnds=vis,
+        visible_hwnds=frozenset(vis_set),
         focus_summary=focus_summary,
     )
 
@@ -133,10 +173,14 @@ def verify_action(
     origin_x: int = 0,
     origin_y: int = 0,
     target_pos: Optional[Tuple[int, int]] = None,
+    stroke_bbox_virtual: Optional[Tuple[int, int, int, int]] = None,
+    stroke_count: int = 0,
     baseline_motion_ratio: float = 0.0,
+    post_settle_diff: float = 0.0,
     is_dynamic_screen: bool = False,
+    media_toggle_mode: str = "",
 ) -> VerificationResult:
-    """Layer 1 ActionVerifier：结合执行结果、OS 语义差异、窗口几何位移与动态基线输出动作生效校验。"""
+    """Layer 1 ActionVerifier：结合执行结果、OS 语义差异、窗口几何位移、媒体静帧探针与动态基线输出动作生效校验。"""
     if not exec_result.ok:
         return VerificationResult(
             status="DEFINITE_FAIL",
@@ -173,6 +217,66 @@ def verify_action(
             patch_size=240,
         )
 
+    # 媒体播/停开关（Toggle）专属物理静帧校验：根治“空格已暂停却判 UNKNOWN -> 再点一次恢复播放”的经典双点 Bug！
+    if media_toggle_mode in ("pause", "play") and after_snap.fg_hwnd == before_snap.fg_hwnd:
+        win_diff_m, win_px_m = (0.0, 0)
+        if before_image is not None and after_image is not None:
+            w_rect_m = after_snap.fg_rect
+            if not (w_rect_m[2] - w_rect_m[0] >= 120 and w_rect_m[3] - w_rect_m[1] >= 80):
+                w_rect_m = (origin_x, origin_y, origin_x + before_image.width, origin_y + before_image.height)
+            win_diff_m, win_px_m = _compute_region_diff_and_changed_px(
+                before_image, after_image, origin_x, origin_y, w_rect_m, max_edge=480, pixel_delta_thresh=18
+            )
+        eff_diff_m = round(max(local_diff, win_diff_m), 5)
+        is_moving_now = bool(is_dynamic_screen) or (baseline_motion_ratio >= 0.0035)
+        if media_toggle_mode == "pause":
+            if not is_moving_now:
+                return VerificationResult(
+                    status="CONFIRMED",
+                    evidence=[
+                        f"media_paused_frozen:post_motion={baseline_motion_ratio:.5f}",
+                        f"post_settle_diff={post_settle_diff:.5f}",
+                        f"win_px={win_px_m}",
+                    ],
+                    local_frame_diff=eff_diff_m,
+                    summary_for_model=(
+                        f"【客观物理实证：视频内容区已完全静止冻结（post_motion={baseline_motion_ratio:.4f}），暂停已成功生效！】"
+                        "请直接返回 done 结束任务，严禁再按空格键或再次点击视频画面，否则会把刚暂停的视频重新恢复播放！"
+                    ),
+                )
+            return VerificationResult(
+                status="UNKNOWN",
+                evidence=[
+                    f"media_still_playing:post_motion={baseline_motion_ratio:.5f}",
+                    f"post_settle_diff={post_settle_diff:.5f}",
+                ],
+                local_frame_diff=eff_diff_m,
+                summary_for_model=(
+                    f"【客观物理实证：视频内容区仍在持续动态播放（post_motion={baseline_motion_ratio:.4f}），上一步未能暂停视频！】"
+                    "请点击视频画面中央或左下角暂停图标（||）来暂停，不要提前报 done。"
+                ),
+            )
+        if media_toggle_mode == "play":
+            if is_moving_now:
+                return VerificationResult(
+                    status="CONFIRMED",
+                    evidence=[f"media_playing_active:post_motion={baseline_motion_ratio:.5f}"],
+                    local_frame_diff=eff_diff_m,
+                    summary_for_model=(
+                        f"【客观物理实证：视频内容区已恢复持续动态播放（post_motion={baseline_motion_ratio:.4f}）！】"
+                        "请直接返回 done 结束任务，严禁再次按空格或点击视频画面以免误暂停！"
+                    ),
+                )
+            return VerificationResult(
+                status="UNKNOWN",
+                evidence=[f"media_still_frozen:post_motion={baseline_motion_ratio:.5f}"],
+                local_frame_diff=eff_diff_m,
+                summary_for_model=(
+                    f"【客观物理实证：视频内容区仍处于静止暂停态（post_motion={baseline_motion_ratio:.4f}），尚未恢复播放！】"
+                    "请点击视频画面中央或左下角播放按钮（▶）。"
+                ),
+            )
+
     if evidence:
         return VerificationResult(
             status="CONFIRMED",
@@ -193,8 +297,45 @@ def verify_action(
             ),
         )
 
-    # 静态界面下的自绘控件剧变（如 QQ/微信/网页同 HWND 弹出「重复登录」Modal，local_diff >= 0.12）：
-    # 明确标记为“局部自绘 UI 发生变化”（动作层面确认，绝不代表目标已完成）
+    # v3.8 / v3.16 绘画画布落墨确认：单笔点睛放宽到 6px，多笔画大图形要求真实落墨（避免「选择」工具拖出虚线框 11px 被误判已落墨！）
+    proc_low = (after_snap.fg_process or before_snap.fg_process or "").lower()
+    is_canvas_draw = action_type == "draw_strokes" or (
+        action_type == "drag" and any(k in proc_low for k in ("mspaint", "photoshop", "krita", "sai", "gimp", "sketch"))
+    )
+    if is_canvas_draw and before_image is not None and after_image is not None:
+        canvas_diff = compute_image_diff(before_image, after_image)
+        bbox_diff, bbox_px = (0.0, 0)
+        if stroke_bbox_virtual is not None:
+            sl, st, sr, sb = stroke_bbox_virtual
+            pad_rect = (sl - 24, st - 24, sr + 24, sb + 24)
+            bbox_diff, bbox_px = _compute_region_diff_and_changed_px(
+                before_image, after_image, origin_x, origin_y, pad_rect, max_edge=640, pixel_delta_thresh=14
+            )
+        min_bbox_px = 40 if stroke_count >= 2 else 6
+        if canvas_diff >= 0.00020 or local_diff >= 0.002 or bbox_diff >= 0.0015 or bbox_px >= min_bbox_px:
+            eff_diff = max(local_diff, canvas_diff, bbox_diff)
+            return VerificationResult(
+                status="CONFIRMED",
+                evidence=[f"canvas_ink_drawn:diff={canvas_diff:.5f}:bbox_px={bbox_px}"],
+                local_frame_diff=round(eff_diff, 5),
+                summary_for_model=(
+                    f"笔画已在画布成功落墨（画布变化={canvas_diff:.4f}，落笔区变化像素={bbox_px}）。"
+                    "请仔细审视当前画面整体构图与完成度，继续绘制下一层结构/细节或按需收尾交卷。"
+                ),
+            )
+        if action_type == "draw_strokes":
+            return VerificationResult(
+                status="UNKNOWN",
+                evidence=[f"canvas_no_ink:diff={canvas_diff:.5f}:bbox_px={bbox_px}"],
+                local_frame_diff=round(max(local_diff, canvas_diff, bbox_diff), 5),
+                summary_for_model=(
+                    f"【画布未检测到有效落墨（diff={canvas_diff:.5f}, bbox_px={bbox_px}）】"
+                    "当前工具极可能误停留在「选择 / 橡皮擦」（例如 Ctrl+A 后按 Delete 会停留在选择框）或颜色为白色！"
+                    "请先点击顶部工具栏「画笔」或「铅笔」并确认颜色1为深色，再重新绘制！"
+                ),
+            )
+
+    # 静态界面下的自绘控件剧变或远端指示器翻转（如点击红/蓝色块触发远端「颜色1」圆圈变色、工具栏按钮切换高亮）：
     if action_type in ("click", "double_click", "right_click") and local_diff >= 0.12:
         return VerificationResult(
             status="CONFIRMED",
@@ -205,6 +346,35 @@ def verify_action(
                 "注意：仅表示点击有视觉反馈，请观察最新完整画面确认是否进入预期状态）。"
             ),
         )
+
+    if action_type in ("click", "double_click", "right_click", "hotkey") and before_image is not None and after_image is not None:
+        win_rect = after_snap.fg_rect
+        if not (win_rect[2] - win_rect[0] >= 120 and win_rect[3] - win_rect[1] >= 80):
+            win_rect = (origin_x, origin_y, origin_x + before_image.width, origin_y + before_image.height)
+        win_diff, win_px = _compute_region_diff_and_changed_px(
+            before_image, after_image, origin_x, origin_y, win_rect, max_edge=480, pixel_delta_thresh=18
+        )
+        # 静态窗口内至少 40 个缩放像素且平均亮度差 >= 0.00008（过滤掉 22px 悬停阴影噪声，稳准捕获色板/工具栏/快捷键真实生效！）
+        if win_px >= 40 and win_diff >= 0.00008:
+            if action_type == "hotkey":
+                return VerificationResult(
+                    status="CONFIRMED",
+                    evidence=[f"hotkey_ui_changed:win_px={win_px}:win_diff={win_diff:.5f}"],
+                    local_frame_diff=round(max(local_diff, win_diff), 5),
+                    summary_for_model=(
+                        f"已确认快捷键在当前窗口触发真实画面变化（变化像素={win_px}）。"
+                        "请结合最新截图直接执行下一步或完成，无需重复按同一快捷键！"
+                    ),
+                )
+            return VerificationResult(
+                status="CONFIRMED",
+                evidence=[f"ui_state_changed:win_px={win_px}:win_diff={win_diff:.5f}"],
+                local_frame_diff=round(max(local_diff, win_diff), 5),
+                summary_for_model=(
+                    f"已确认窗口内控件状态发生变化（如色板/工具高亮/选项已切换，变化像素={win_px}）。"
+                    "请结合最新截图直接执行下一步，无需重复点击！"
+                ),
+            )
 
     # 局部帧差仅作辅助信号，归入 UNKNOWN 交给下一轮大模型看最新完整画面判定
     cue = (

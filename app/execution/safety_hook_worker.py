@@ -251,8 +251,12 @@ class SafetyGuardClient:
             return self.status
         self._ready_evt.clear()
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable, "--safety-hook-worker", str(self.yield_px)]
+        else:
+            cmd = [sys.executable, __file__, "--worker", str(self.yield_px)]
         self._proc = subprocess.Popen(
-            [sys.executable, __file__, "--worker", str(self.yield_px)],
+            cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,

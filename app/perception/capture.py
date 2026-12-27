@@ -219,8 +219,14 @@ def _rects_intersect(a: Tuple[int, int, int, int], b: Tuple[int, int, int, int])
 def enum_visible_windows(
     region: Optional[Tuple[int, int, int, int]] = None,
     exclude_own_pid: bool = True,
+    include_untitled: bool = False,
 ) -> List[VisibleWindow]:
-    """枚举当前屏幕区域内所有真实可见（非最小化、非 UWP 幽灵）的顶层窗口。"""
+    """枚举当前屏幕区域内所有真实可见（非最小化、非 UWP 幽灵）的顶层窗口。
+
+    当 include_untitled=True（供遮挡校验白名单使用）时，一并保留无标题真实可见窗
+    （如 PowerPoint OfficePLUS WinForms 面板、Ribbon 浮层、Electron 无标题弹窗），
+    彻底杜绝将其误判为“突发遮挡弹窗”导致连续 BLOCKED_OCCLUDED 拒动鼠标！
+    """
     enable_per_monitor_dpi_v2()
     own_pid = os.getpid()
     results: List[VisibleWindow] = []
@@ -251,7 +257,7 @@ def enum_visible_windows(
             user32.GetWindowTextW(hwnd, buf, length + 1)
             title = buf.value
 
-        if not title:
+        if not title and not include_untitled:
             return True
 
         results.append(

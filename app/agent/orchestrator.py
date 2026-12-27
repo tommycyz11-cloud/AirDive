@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+import math
 import os
 import re
 import threading
@@ -23,9 +24,9 @@ import time
 from dataclasses import asdict, dataclass
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
+from app.agent.computer_memory import ComputerMemory
 from app.agent.evidence_gate import check_pre_action_evidence
-from app.agent.model_client import ModelConfig, ModelDecision, MultimodalModelClient
-from app.agent.planner import ThinkingBrainClient
+from app.agent.model_client import ModelConfig, ModelDecision, ModelRequestAborted, MultimodalModelClient
 from app.agent.risk_gate import RiskDecision, evaluate_risk
 from app.agent.state_machine import ActionFingerprint, TaskStateMachine
 from app.agent.steer_router import SteerDecision, classify_mid_task_input
@@ -44,6 +45,7 @@ from app.execution.win32_input import (
     ActionResult,
     click,
     drag,
+    draw_strokes,
     get_cursor_pos,
     get_root_window_at,
     hover,
@@ -109,9 +111,115 @@ def _is_dialog_trigger_hotkey(keys: Optional[List[str]]) -> bool:
     return False
 
 
+def _is_drawing_context(user_goal: str, fg_process: str, fg_title: str = "") -> bool:
+    """仅当前台窗口已真正进入绘图/画图软件时才激活高分辨率艺术画师模式（桌面/运行框阶段保持轻快标准模式，省 1400+ tokens 与 2~4s！）。"""
+    _ = user_goal
+    proc_low = (fg_process or "").lower()
+    if any(p in proc_low for p in ("mspaint", "photoshop", "krita", "sai", "gimp", "sketch", "blender", "excalidraw")):
+        return True
+    t_low = (fg_title or "").lower()
+    if "画图" in (fg_title or "") or "paint" in t_low or "excalidraw" in t_low:
+        return True
+    return False
+
+
+def _is_win_r_hotkey(keys: Optional[List[str]]) -> bool:
+    if not keys:
+        return False
+    low = {k.strip().lower() for k in keys if k and k.strip()}
+    return bool(low & {"win", "lwin", "rwin"}) and ("r" in low) and len(low) == 2
+
+
 def _is_single_line_dialog_title(title: str) -> bool:
     low = (title or "").strip().lower()
     return any(k in low for k in ("运行", "run", "另存为", "save as", "打开", "open", "重命名", "rename"))
+
+
+def _detect_media_toggle_mode(
+    user_goal: str,
+    active_corrections: List[str],
+    action_obj: ModelDecision,
+    fg_process: str,
+    fg_title: str,
+) -> str:
+    """识别当前动作是否为视频/音频播停开关（Toggle），用于启用 230ms 静帧探针防止“空格已暂停又点一次恢复播放”。"""
+    act = action_obj.action
+    keys_low = {k.strip().lower() for k in (action_obj.keys or []) if k and k.strip()}
+    is_toggle_key = act == "hotkey" and bool(keys_low & {"space", "k", "media_play_pause", "play_pause"})
+    proc_low = (fg_process or "").lower()
+    title_low = (fg_title or "").lower()
+    is_media_win = (
+        any(p in proc_low for p in ("chrome", "msedge", "firefox", "brave", "opera", "bilibili", "potplayer", "vlc", "mpv", "qqmusic", "cloudmusic", "spotify", "wmplayer"))
+        or any(k in title_low for k in ("哔哩哔哩", "bilibili", "youtube", "爱奇艺", "腾讯视频", "优酷", "抖音", "视频", "music"))
+    )
+    if not (is_toggle_key or (act == "click" and is_media_win)):
+        return ""
+
+    # 优先依据本步意图与最新纠偏，其次用户总目标（避免总目标为“放大”而最新纠偏为“暂停视频”时漏判）
+    intent_parts = [action_obj.intent_label or ""]
+    if active_corrections:
+        intent_parts.append(active_corrections[-1])
+    intent_parts.append(user_goal or "")
+    combined = " ".join(intent_parts).lower()
+
+    resume_kws = ("继续播放", "恢复播放", "取消暂停", "重新播放", "resume")
+    pause_kws = ("暂停", "停止播放", "别放了", "先停一下", "pause")
+    play_kws = ("播放视频", "开始播放", "播放一下", "play")
+
+    if any(k in combined for k in resume_kws):
+        return "play"
+    if any(k in combined for k in pause_kws):
+        return "pause"
+    if is_toggle_key and any(k in combined for k in play_kws):
+        return "play"
+    return ""
+
+
+def _expand_draw_decision_to_phys_strokes(
+    decision: ModelDecision,
+    frame: CaptureFrame,
+) -> List[List[Tuple[int, int]]]:
+    """将 draw_strokes 中的自由曲线 strokes、等比正圆 circles 与矩形 rects 统一展开为虚拟桌面物理像素折线。
+
+    关键设计（v3.16）：circles 的 3 元 [cx, cy, r_y] 严格按物理像素等半径 r_px = r_y * frame.height 采样，
+    在 16:10 / 16:9 / 21:9 宽屏上 100% 画出数学正圆（绝不被压扁成椭圆），并自带 8° 闭合防缺口重叠。
+    """
+    phys_strokes: List[List[Tuple[int, int]]] = []
+    min_x, max_x = frame.origin_x + 1, frame.origin_x + max(2, frame.width - 2)
+    min_y, max_y = frame.origin_y + 1, frame.origin_y + max(2, frame.height - 2)
+
+    def _clamp(px: int, py: int) -> Tuple[int, int]:
+        return max(min_x, min(max_x, px)), max(min_y, min(max_y, py))
+
+    for st in (decision.strokes or ()):
+        pts = [_clamp(*frame.to_virtual(int(round(nx * frame.width)), int(round(ny * frame.height)))) for (nx, ny) in st]
+        if pts:
+            phys_strokes.append(pts)
+
+    for (cx_n, cy_n, ry_n, rx_opt) in (decision.circles or ()):
+        cx_px, cy_px = frame.to_virtual(int(round(cx_n * frame.width)), int(round(cy_n * frame.height)))
+        ry_px = max(3.0, ry_n * frame.height)
+        rx_px = max(3.0, rx_opt * frame.width) if rx_opt is not None else ry_px
+        segs = max(24, min(48, int(round((rx_px + ry_px) * 0.16))))
+        ring: List[Tuple[int, int]] = []
+        # 完整 360° + 8° 微量收口搭接，确保 Win11 画图闭合无缺口
+        total_rad = 2.0 * math.pi + 0.14
+        for i in range(segs + 1):
+            ang = total_rad * (i / float(segs))
+            px = int(round(cx_px + rx_px * math.cos(ang)))
+            py = int(round(cy_px + ry_px * math.sin(ang)))
+            pt = _clamp(px, py)
+            if not ring or pt != ring[-1]:
+                ring.append(pt)
+        if len(ring) >= 3:
+            phys_strokes.append(ring)
+
+    for (x1_n, y1_n, x2_n, y2_n) in (decision.rects or ()):
+        x1, y1 = _clamp(*frame.to_virtual(int(round(x1_n * frame.width)), int(round(y1_n * frame.height))))
+        x2, y2 = _clamp(*frame.to_virtual(int(round(x2_n * frame.width)), int(round(y2_n * frame.height))))
+        phys_strokes.append([(x1, y1), (x2, y1), (x2, y2), (x1, y2), (x1, y1)])
+
+    return phys_strokes
 
 
 def validate_action_target(
@@ -181,13 +289,23 @@ def sanitize_action_batch(sub_actions: List[ModelDecision]) -> Tuple[List[ModelD
     first = sub_actions[0]
     a0 = first.action
 
-    if a0 in ("double_click", "right_click", "drag", "scroll", "hover", "wait", "zoom_grid"):
+    if a0 in ("double_click", "right_click", "drag", "draw_strokes", "scroll", "hover", "wait", "zoom_grid"):
         return [first], f"truncated_after_{a0}"
-    if a0 == "hotkey" and _is_window_switching_hotkey(first.keys):
-        return [first], f"truncated_after_switch_hotkey:{'+'.join(first.keys or [])}"
 
     def _is_enter(d: ModelDecision) -> bool:
         return d.action == "hotkey" and {k.strip().lower() for k in (d.keys or [])} in ({"enter"}, {"return"})
+
+    # v3.8 实证门控特例：允许 Win+R -> type_text [-> Enter] 一步启动应用（执行期代码会实时轮询确认「运行」窗获得焦点后再打字，零盲打风险！）
+    if a0 == "hotkey" and _is_win_r_hotkey(first.keys):
+        if len(sub_actions) >= 2 and sub_actions[1].action == "type_text":
+            run_kept = [first, sub_actions[1]]
+            if len(sub_actions) >= 3 and _is_enter(sub_actions[2]):
+                run_kept.append(sub_actions[2])
+            return run_kept, ("" if len(run_kept) == len(sub_actions) else "truncated_after_win_r_launch")
+        return [first], f"truncated_after_switch_hotkey:{'+'.join(first.keys or [])}"
+
+    if a0 == "hotkey" and _is_window_switching_hotkey(first.keys):
+        return [first], f"truncated_after_switch_hotkey:{'+'.join(first.keys or [])}"
 
     def _is_safe_edit_hotkey(d: ModelDecision) -> bool:
         if d.action != "hotkey" or _is_window_switching_hotkey(d.keys):
@@ -207,8 +325,11 @@ def sanitize_action_batch(sub_actions: List[ModelDecision]) -> Tuple[List[ModelD
         if _is_enter(prev):
             reason = f"truncated_after_enter:{na}"
             break
-        # 绝不允许连招内出现会切窗的动作或快捷键
-        if na in ("double_click", "right_click", "drag", "scroll", "hover", "wait", "zoom_grid"):
+        # 绝不允许连招内出现会切窗的动作或快捷键（特例：click 后允许单步 drag，如选色+拖粗细滑块）
+        if na in ("double_click", "right_click", "scroll", "hover", "wait", "zoom_grid"):
+            reason = f"blocked_topology_step:{pa}->{na}"
+            break
+        if na == "drag" and pa != "click":
             reason = f"blocked_topology_step:{pa}->{na}"
             break
         if na == "hotkey" and _is_window_switching_hotkey(nxt.keys):
@@ -216,9 +337,12 @@ def sanitize_action_batch(sub_actions: List[ModelDecision]) -> Tuple[List[ModelD
             break
 
         if pa == "click":
-            # click 后严禁直接再 click（防新建->文本文档跨菜单盲点），允许输入或编辑快捷键
+            # click 后严禁直接再 click（防新建->文本文档跨菜单盲点），允许输入、编辑快捷键，或画图选色/笔触后立刻 draw_strokes / drag（如拖粗细滑块）！
             if na == "type_text" or _is_safe_edit_hotkey(nxt):
                 kept.append(nxt)
+            elif na in ("draw_strokes", "drag"):
+                kept.append(nxt)
+                break  # 拖完或画完一整层后必须重看画面确认效果
             else:
                 reason = f"blocked_blind_chain:click->{na}"
                 break
@@ -284,7 +408,6 @@ class AgentOrchestrator:
         self.on_finished = on_finished
 
         self.client = model_client_override or MultimodalModelClient(model_config)
-        self.planner = ThinkingBrainClient(model_config)
         self._stop_evt = threading.Event()
         self._pause_evt = threading.Event()  # set = paused
         self._confirm_evt = threading.Event()
@@ -304,7 +427,13 @@ class AgentOrchestrator:
         self._thread: Optional[threading.Thread] = None
         self._state_machine: Optional[TaskStateMachine] = None
         self._current_goal: str = ""
+        self._stopped_goal: str = ""
+        self._stopped_note: str = ""
+        self._pending_focus_region: Optional[Tuple[Tuple[int, int, int, int], Any]] = None
         self._last_step_narration: str = ""
+        self._physically_acting: bool = False
+        # v3.6.1 跨任务桌面记忆库（滚窗短索引 + 按需原始 OCR/截图回溯）
+        self.memory = ComputerMemory(max_steps=60, max_facts=10)
         # v3.6 MiniSkydive 同款开口预感知缓存（线程安全，单槽防并发堆积）
         self._precap_lock = threading.Lock()
         self._precap_cache: Optional[_PreCaptureSnapshot] = None
@@ -332,13 +461,28 @@ class AgentOrchestrator:
         return self._current_goal
 
     @property
+    def stopped_goal(self) -> str:
+        return self._stopped_goal
+
+    @property
+    def has_stopped_task(self) -> bool:
+        return bool((self._stopped_goal or "").strip())
+
+    @property
+    def has_resumable_task(self) -> bool:
+        return bool((self.is_running and self.is_paused) or (self._stopped_goal or "").strip())
+
+    @property
     def last_step_narration(self) -> str:
         return self._last_step_narration
+
+    @property
+    def is_physically_acting(self) -> bool:
+        return self._physically_acting
 
     def update_model_config(self, config: ModelConfig) -> None:
         self.model_config = config
         self.client = MultimodalModelClient(config)
-        self.planner.update_config(config)
 
     def prewarm_client(self) -> bool:
         """提前预热视觉主模型跨任务 SOCKS5+TLS 连接池（供启动与开麦瞬间后台调用）。"""
@@ -347,7 +491,6 @@ class AgentOrchestrator:
     def shutdown_pool(self) -> None:
         """仅在客户端整体退出时释放全局连接池与预感知子进程。"""
         self.client.close(close_pool=True)
-        self.planner.close()
         with self._precap_lock:
             u = self._precap_uia
             c = self._precap_capturer
@@ -516,6 +659,11 @@ class AgentOrchestrator:
             self._correction_queue.append(dec)
         self._interrupt_batch_evt.set()
         self._invalidate_cache_evt.set()
+        # v3.8.2 思考期说话立即切断正在等待的云端 HTTP 请求（<20ms 唤醒重规划，绝不再等 5~10s 执行旧计划！）
+        try:
+            self.client.abort_inflight()
+        except Exception:
+            pass
         if self._state_machine is not None:
             self._state_machine.reset_loop_counters()
             if self._state_machine.executed_action_steps >= self._state_machine._step_limit_ceiling - 5:
@@ -550,12 +698,20 @@ class AgentOrchestrator:
         self._confirm_evt.set()
 
     def stop(self, wait: bool = False, timeout: float = 2.5) -> None:
+        # 仅当确有正在运行中的任务被中止时，记忆其目标与最近一步播报，供圆球右下角「继续」按钮一键续跑
+        if self.is_running and self._current_goal.strip() and not self._stop_evt.is_set():
+            self._stopped_goal = self._current_goal.strip()
+            self._stopped_note = (self._last_step_narration or "").strip()
         self._stop_evt.set()
         self._pause_evt.clear()
         self._waiting_answer_evt.clear()
         self._answer_ready_evt.set()
         self._confirm_choice = "cancel"
         self._confirm_evt.set()
+        try:
+            self.client.abort_inflight()
+        except Exception:
+            pass
         if self.safety_guard:
             self.safety_guard.disarm()
         release_all_modifiers()
@@ -568,10 +724,45 @@ class AgentOrchestrator:
         ):
             self._thread.join(timeout=timeout)
 
-    def start_task(self, user_goal: str, max_steps: int = 30) -> bool:
+    def clear_stopped_task(self) -> None:
+        self._stopped_goal = ""
+        self._stopped_note = ""
+
+    def resume_stopped_task(self, max_steps: int = 30) -> bool:
+        """一键续跑最近一次被用户中止的任务（保留跨任务记忆与已做步骤摘要，不从头盲目重来）。"""
+        goal = (self._stopped_goal or "").strip()
+        if not goal:
+            return False
+        if self.is_running:
+            if self._stop_evt.is_set() and self._thread is not None:
+                self._thread.join(timeout=2.0)
+            if self.is_running:
+                return False
+        note = (self._stopped_note or "").strip()
+        hint = (
+            f"刚才因用户中止停在「{note}」，用户已点继续，请基于当前真实屏幕现状直接接着完成剩余步骤。"
+            if note
+            else "刚才任务被用户临时中止，用户已点继续，请基于当前真实屏幕现状直接接着完成剩余步骤。"
+        )
+        self._last_task_summary = f"【中止后续跑】原目标：{goal}；{hint}"
+        self._last_task_ended_at = time.time()
+        self._stopped_goal = ""
+        self._stopped_note = ""
+        return self.start_task(goal, max_steps=max_steps)
+
+    def start_task(
+        self,
+        user_goal: str,
+        max_steps: int = 30,
+        *,
+        focus_region: Optional[Tuple[Tuple[int, int, int, int], Any]] = None,
+    ) -> bool:
         if self.is_running:
             self.inject_correction(user_goal)
             return False
+        self._stopped_goal = ""
+        self._stopped_note = ""
+        self._pending_focus_region = focus_region
         self._stop_evt.clear()
         self._pause_evt.clear()
         self._waiting_answer_evt.clear()
@@ -619,6 +810,10 @@ class AgentOrchestrator:
                 return False
             time.sleep(0.05)
         return not self._stop_evt.is_set()
+
+    def _has_pending_corrections(self) -> bool:
+        with self._lock:
+            return bool(self._correction_queue)
 
     def _consume_corrections(self) -> List[SteerDecision]:
         with self._lock:
@@ -728,6 +923,15 @@ class AgentOrchestrator:
                 vx, vy = frame.to_virtual(lx, ly)
             return (vx, vy), (vx - 24, vy - 24, 48, 48), None
 
+        if decision.action == "draw_strokes" and (decision.strokes or decision.circles or decision.rects):
+            phys_all = _expand_draw_decision_to_phys_strokes(decision, frame)
+            all_v = [pt for st in phys_all for pt in st]
+            if all_v:
+                xs = [p[0] for p in all_v]
+                ys = [p[1] for p in all_v]
+                l, t, r, b = min(xs), min(ys), max(xs), max(ys)
+                return ((l + r) // 2, (t + b) // 2), (l, t, max(24, r - l), max(24, b - t)), None
+
         return None, None, None
 
     def _run_loop(self, user_goal: str, max_steps: int) -> None:
@@ -736,11 +940,25 @@ class AgentOrchestrator:
         tracer = TraceLogger(base_dir=trace_root, save_images=True)
         sm = TaskStateMachine(task_id=tracer.task_id, max_action_steps=max_steps)
         self._state_machine = sm
-        tracer.log_event("task_start", {"user_goal": user_goal, "mode": "act", "model": self.model_config.model})
+        active_focus = self._pending_focus_region
+        self._pending_focus_region = None
+        focus_virt_rect: Optional[Tuple[int, int, int, int]] = None
+        focus_crop_img = None
+        if active_focus is not None:
+            focus_virt_rect, focus_crop_img = active_focus
+            if focus_crop_img is not None:
+                try:
+                    tracer.save_image(focus_crop_img, "focus_crop.jpg", sync=False)
+                except Exception:
+                    pass
+        start_meta: Dict[str, Any] = {"user_goal": user_goal, "mode": "act", "model": self.model_config.model}
+        if focus_virt_rect is not None:
+            start_meta["focus_region"] = list(focus_virt_rect)
+        tracer.log_event("task_start", start_meta)
 
         capturer = ScreenCapturer(monitor_index=0)
-        # 极速并行窗口：原生 COM UIA 硬上限 0.22s（<= WinRT OCR ~180ms，绝不拖慢每步延迟）
-        uia_client = UIAWorkerClient(timeout_s=0.22, breaker_threshold=2, breaker_duration_s=90.0)
+        # 并行感知窗口：Win11 XAML 画图/Chrome UIA 常在 220~380ms 完成，放宽至 0.45s 避免连续超时触发熔断致工具栏失明！
+        uia_client = UIAWorkerClient(timeout_s=0.45, breaker_threshold=3, breaker_duration_s=30.0)
         perc_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="perc")
         uia_empty_skip_until: Dict[int, float] = {}
 
@@ -748,11 +966,16 @@ class AgentOrchestrator:
         task_state = TaskState(goal=user_goal)
         prior_soft_blocks: set[Tuple[int, str]] = set()
         unknown_streak = 0
-        plan_fut = perc_pool.submit(self.planner.build_task_plan, user_goal) if self.planner.enabled else None
-        task_plan: List[str] = []
+        parse_error_streak = 0
+        draw_strokes_turns = 0
+        draw_convergence_checked = False
         stall_advice = ""
         recent_action_notes: List[str] = []
-        last_missed_pos: Optional[Tuple[int, int]] = None  # 上一步点空坐标，在下一张图上画洋红 ✕ 视觉闭环自纠
+        last_missed_pos: Optional[Tuple[int, int]] = None  # 上一步点空坐标，在下一张图上画空心准星视觉闭环自纠
+        # v3.8.2 错误坐标死区黑名单：防止在错误位置反复点击却死不改正（同窗切标题/切窗自动清空）
+        recent_clicks: List[Tuple[int, int, int, str, bool]] = []  # (hwnd, vx, vy, intent_label, changed_win_or_popup)
+        banned_click_zones: List[Tuple[int, int, int, str]] = []  # (hwnd, vx, vy, desc)
+        last_seen_win_key: Tuple[int, str] = (0, "")
 
         feedback_from_prev = ""
         active_corrections: List[str] = []  # 去重且带步号，避免旧纠偏倒退重做
@@ -760,6 +983,8 @@ class AgentOrchestrator:
         if self._last_task_summary and (time.time() - self._last_task_ended_at) <= 300.0:
             prev_task_ctx = self._last_task_summary
         active_zoom: Optional[ZoomCropResult] = None
+        pending_recalled_image = None
+        consecutive_recalls = 0
         cached_next_frame: Optional[CaptureFrame] = None
         turn_index = 0
         final_ok = False
@@ -774,12 +999,7 @@ class AgentOrchestrator:
 
                 turn_index += 1
                 timings: Dict[str, float] = {}
-                think_hint = (
-                    f"🔍 正在分析画面，规划第 {turn_index} 步…"
-                    if turn_index == 1
-                    else f"🔍 {self._last_step_narration[:18]} → 核对下一步…"
-                )
-                self._emit_state("thinking", think_hint)
+                self._emit_state("thinking", "Thinking...")
 
                 # 1. 优先复用上一轮 Settle 刚抓好的终帧（暂停恢复或收到插话后强制丢弃旧帧重新抓屏）
                 if self._invalidate_cache_evt.is_set():
@@ -881,27 +1101,37 @@ class AgentOrchestrator:
                         break
                     continue
 
-                # 先按前景窗口与可交互性精选 Top 45 后再统一编号，保证图上编号 [1..N] 与文本表 100% 同源对应
+                # 先判断画图模式：画图工具栏含工具+画笔+形状+双排色板，放宽至 Top 75 确保橡皮擦/画笔/全部色块均有精准红色 UIA 编号！
+                in_drawing_mode = _is_drawing_context(user_goal, before_snap.fg_process, before_snap.fg_title)
                 fg_is_desktop = (before_snap.fg_title or "").strip().lower() in ("program manager", "")
+                fuse_max_el = 75 if in_drawing_mode else 45
                 fused = fuse_elements(
                     uia_res.elements,
                     ocr_lines,
-                    max_elements=45,
+                    max_elements=fuse_max_el,
                     priority_rect=(None if fg_is_desktop else before_snap.fg_rect),
                 )
                 elements_by_id = {e.id: e for e in fused}
 
                 # 动态分辨率：常规步用 1152px + MEDIUM（快 ~500ms 且 Token 减半）；
-                # 仅在自绘无编号窗（UIA<5）、点空洋红叉纠偏、桌面首步或局部放大时升档 1280px + HIGH！
+                # 仅在自绘无编号窗（UIA<5）、点空洋红叉纠偏、桌面首步、画图创作或局部放大时升档 1280px + HIGH！
                 high_detail = bool(
-                    active_zoom is not None
+                    in_drawing_mode
+                    or active_zoom is not None
                     or last_missed_pos is not None
                     or len(uia_res.elements) < 5
                     or (turn_index == 1 and fg_is_desktop)
                 )
                 som_target_edge = 1280 if high_detail else min(1152, self.model_config.max_image_edge)
 
-                # 先缩图到模型实际尺寸再 1:1 锐利绘制角标与 100~900 网线，杜绝二次缩放变糊！
+                # 先缩图到模型实际尺寸再 1:1 锐利绘制角标、100~900（画图模式叠加 50 细格）网线与错误禁点红叉，杜绝二次缩放变糊！
+                cur_win_key = (before_snap.fg_hwnd, before_snap.fg_title)
+                if last_seen_win_key[0] and cur_win_key != last_seen_win_key:
+                    banned_click_zones = [b for b in banned_click_zones if b[0] == before_snap.fg_hwnd]
+                    recent_clicks = [r for r in recent_clicks if r[0] == before_snap.fg_hwnd]
+                last_seen_win_key = cur_win_key
+                active_ban_pts = [(bx, by) for bh, bx, by, _ in banned_click_zones if bh == before_snap.fg_hwnd]
+
                 if active_zoom is not None:
                     image_for_model = active_zoom.image
                     is_zoom_turn = True
@@ -912,7 +1142,9 @@ class AgentOrchestrator:
                         frame.origin_x,
                         frame.origin_y,
                         draw_ruler=True,
+                        drawing_mode=in_drawing_mode,
                         missed_click_virtual=last_missed_pos,
+                        banned_clicks_virtual=active_ban_pts,
                         target_max_edge=som_target_edge,
                     )
                     is_zoom_turn = False
@@ -923,35 +1155,26 @@ class AgentOrchestrator:
                 before_path = tracer.save_image(frame.image, f"step_{turn_index:02d}_before.png")
                 som_path = tracer.save_image(image_for_model, f"step_{turn_index:02d}_model_in.png")
 
-                # 3. 调多模态模型规划下一步严格 JSON 动作（思考脑路线图绝对零阻塞第 1 步，算完即并入）
-                if plan_fut is not None and (plan_fut.done() or turn_index >= 2):
-                    try:
-                        task_plan, plan_ms = plan_fut.result(timeout=0.05)
-                        if task_plan:
-                            timings["plan_ms"] = round(plan_ms, 1)
-                            tracer.log_event("task_plan", {"planner": self.planner.label, "steps": task_plan, "ms": round(plan_ms, 1)})
-                        plan_fut = None
-                    except Exception:
-                        if turn_index >= 2:
-                            plan_fut = None
-
+                # 3. 统一单脑规划下一步严格 JSON 动作（无冗余思考脑调用，零幻觉路线干扰）
                 new_correction = ""
                 steers = self._consume_corrections()
                 for st in steers:
                     if st.steer_type == "REPLACE_GOAL":
-                        # 真正覆写 user_goal，彻底清空旧历史、旧路线、旧死胡同，绝不新旧目标互殴！
+                        # 真正覆写 user_goal，彻底清空旧历史、旧死胡同，绝不新旧目标互殴！
                         old_goal = user_goal
                         user_goal = st.effective_text or st.raw_text
                         self._current_goal = user_goal
                         task_state.reset_for_new_goal(user_goal)
                         self.client.reset_history()
                         active_corrections.clear()
-                        task_plan.clear()
-                        plan_fut = None
                         prior_soft_blocks.clear()
                         sm.reset_loop_counters()
                         last_missed_pos = None
                         unknown_streak = 0
+                        draw_strokes_turns = 0
+                        draw_convergence_checked = False
+                        banned_click_zones.clear()
+                        recent_clicks.clear()
                         stall_advice = ""
                         feedback_from_prev = f"【已切换全新目标】请完全忘掉之前任务，立刻开始执行新目标：{user_goal}"
                         tracer.log_event(
@@ -1000,39 +1223,140 @@ class AgentOrchestrator:
                     else ""
                 )
                 win_ctx = f"[{before_snap.fg_process}] {before_snap.fg_title}{rect_hint}"
-                try:
-                    decision = self.client.plan_next_action(
+                el_limit = 75 if in_drawing_mode else 45
+                ban_prompt_suffix = ""
+                if active_ban_pts:
+                    ban_coords_str = ", ".join(
+                        f"({int(round(((bx - frame.origin_x) / float(max(1, frame.width))) * 1000))},"
+                        f"{int(round(((by - frame.origin_y) / float(max(1, frame.height))) * 1000))})"
+                        for bx, by in active_ban_pts[-4:]
+                    )
+                    ban_prompt_suffix = (
+                        f" 【本窗红叉 BAN 禁点区（已证实点歪/无效，代码将强制拒收，严禁再点这些坐标周围 40px！）】: {ban_coords_str}"
+                    )
+
+                def _on_model_retry(cur: int, tot: int, reason_tag: str) -> None:
+                    r = str(reason_tag or "").lower()
+                    if "timeout" in r:
+                        msg_r = f"模型响应超时，正在重试 ({cur}/{tot})..."
+                    elif "http_429" in r:
+                        msg_r = f"模型请求限流，正在重试 ({cur}/{tot})..."
+                    else:
+                        msg_r = f"模型连接中断，正在重连 ({cur}/{tot})..."
+                    self._emit_state("reconnecting", msg_r)
+
+                focus_norm_box: Optional[Tuple[int, int, int, int]] = None
+                if focus_virt_rect is not None and frame.width > 0 and frame.height > 0:
+                    fx, fy, fw, fh = focus_virt_rect
+                    nx1 = max(0, min(1000, int(round((fx - frame.origin_x) * 1000.0 / frame.width))))
+                    ny1 = max(0, min(1000, int(round((fy - frame.origin_y) * 1000.0 / frame.height))))
+                    nx2 = max(nx1 + 1, min(1000, int(round((fx + fw - frame.origin_x) * 1000.0 / frame.width))))
+                    ny2 = max(ny1 + 1, min(1000, int(round((fy + fh - frame.origin_y) * 1000.0 / frame.height))))
+                    focus_norm_box = (nx1, ny1, nx2, ny2)
+
+                def _call_plan() -> ModelDecision:
+                    return self.client.plan_next_action(
                         user_goal=user_goal,
                         step_index=turn_index,
                         image=image_for_model,
-                        elements_summary=self._format_elements_summary(fused, frame, limit=45),
+                        elements_summary=self._format_elements_summary(fused, frame, limit=el_limit),
                         window_context=win_ctx,
-                        feedback_from_prev=feedback_from_prev,
+                        feedback_from_prev=(feedback_from_prev + ban_prompt_suffix).strip(),
                         is_zoomed_crop=is_zoom_turn,
                         high_detail=high_detail,
                         user_correction=new_correction,
                         active_corrections=active_corrections,
                         previous_task_context=prev_task_ctx if turn_index == 1 else "",
-                        task_plan=task_plan,
                         task_state_block=task_state.to_prompt_block(turn_index),
+                        memory_index_block=self.memory.to_compact_index_block(),
+                        recalled_image=pending_recalled_image,
+                        focus_region_norm=focus_norm_box,
+                        focus_crop_image=focus_crop_img if turn_index == 1 else None,
                         stall_advice=stall_advice,
-                        on_retry=lambda cur, tot, _e: self._emit_state(
-                            "thinking", f"🔄 网络抖动，第 {cur}/{tot} 次自动重连模型…"
-                        ),
+                        drawing_mode=in_drawing_mode,
+                        on_retry=_on_model_retry,
                     )
+
+                self.client.clear_abort()
+                if self._has_pending_corrections():
+                    self._emit_state("thinking", "Thinking...")
+                    continue
+                try:
+                    decision = _call_plan()
+                except ModelRequestAborted:
+                    if self._stop_evt.is_set():
+                        final_msg = "任务已停止"
+                        break
+                    tracer.log_event("think_aborted_for_steer", {"step": turn_index})
+                    self._emit_state("thinking", "Thinking...")
+                    continue
                 except Exception as e:
-                    tracer.log_event("model_error", {"step": turn_index, "error": str(e)})
-                    self._emit_state("stopped", f"❌ 模型调用失败：{e}")
-                    final_msg = f"模型调用失败：{e}"
+                    err_low = str(e).lower()
+                    is_transient = any(
+                        k in err_low
+                        for k in ("timed out", "timeout", "eof", "reset", "broken pipe", "remotely closed", "connection", "502", "503", "504", "429")
+                    )
+                    if is_transient and not self._stop_evt.is_set() and not self._has_pending_corrections():
+                        tracer.log_event("model_retry_recovery", {"step": turn_index, "error": str(e)[:180]})
+                        retry_msg = "模型响应超时，正在重连..." if ("timeout" in err_low or "timed out" in err_low) else "模型连接中断，正在重连..."
+                        self._emit_state("reconnecting", retry_msg)
+                        self.client.flush_connection_pool()
+                        time.sleep(0.35)
+                        self.client.clear_abort()
+                        try:
+                            decision = _call_plan()
+                        except ModelRequestAborted:
+                            if self._stop_evt.is_set():
+                                final_msg = "任务已停止"
+                                break
+                            tracer.log_event("think_aborted_for_steer", {"step": turn_index})
+                            self._emit_state("thinking", "Thinking...")
+                            continue
+                        except Exception as e2:
+                            tracer.log_event("model_error", {"step": turn_index, "error": str(e2)})
+                            short_e2 = "请求超时" if ("timeout" in str(e2).lower() or "timed out" in str(e2).lower()) else str(e2)[:40]
+                            self._emit_state("error", f"模型已断连：{short_e2}")
+                            final_msg = f"模型已断连：{short_e2}"
+                            break
+                    else:
+                        if self._stop_evt.is_set():
+                            final_msg = "任务已停止"
+                            break
+                        if self._has_pending_corrections():
+                            tracer.log_event("think_aborted_for_steer", {"step": turn_index})
+                            self._emit_state("thinking", "Thinking...")
+                            continue
+                        tracer.log_event("model_error", {"step": turn_index, "error": str(e)})
+                        short_e = "请求超时" if ("timeout" in err_low or "timed out" in err_low) else str(e)[:40]
+                        self._emit_state("error", f"模型已断连：{short_e}")
+                        final_msg = f"模型已断连：{short_e}"
+                        break
+
+                # v3.8.2 思后过期决策守卫：若思考刚结束瞬间用户已经插话，立刻丢弃过期的旧动作，绝不执行错点击！
+                if self._stop_evt.is_set():
+                    final_msg = "任务已停止"
                     break
+                if self._has_pending_corrections():
+                    tracer.log_event("stale_decision_discarded_for_steer", {"step": turn_index, "discarded_action": decision.action})
+                    self._emit_state("thinking", "Thinking...")
+                    continue
                 stall_advice = ""
+                pending_recalled_image = None
                 if decision.claimed_stage:
                     task_state.claimed_stage = decision.claimed_stage
+                if decision.memory_note:
+                    self.memory.record_fact(
+                        decision.memory_note,
+                        source_window=f"{before_snap.fg_process}:{before_snap.fg_title[:20]}",
+                    )
                 timings["model_ms"] = round(decision.latency_ms, 1)
 
-                # 模型返回格式异常
+                # 模型返回格式异常（连续 4 次解析失败则优雅退出并清晰提示，避免死循环或静默卡死）
                 if decision.parse_error:
-                    feedback_from_prev = f"你上次输出无法解析（{decision.parse_error}），请严格只输出一个合法 JSON 对象。"
+                    parse_error_streak += 1
+                    feedback_from_prev = (
+                        f"你上次输出无法解析（{decision.parse_error}），请立刻停止长思考，严格只输出 1 个含 action 键的单行合法 JSON 对象。"
+                    )
                     tracer.log_step(
                         StepTraceRecord(
                             task_id=tracer.task_id,
@@ -1046,7 +1370,14 @@ class AgentOrchestrator:
                             som_image=som_path,
                         )
                     )
+                    if parse_error_streak >= 4:
+                        final_msg = "模型连续未输出合法动作指令，请重试或在设置中切换模型"
+                        tracer.log_event("task_fail", {"step": turn_index, "message": final_msg, "reason": "consecutive_parse_errors"})
+                        self._emit_clear()
+                        self._emit_state("error", final_msg)
+                        break
                     continue
+                parse_error_streak = 0
 
                 # 终止/询问/放大类非物理动作处理（全部落盘模型耗时与 Token，彻底消除“步外耗时黑洞”）
                 if decision.action == "done":
@@ -1057,8 +1388,36 @@ class AgentOrchestrator:
                         "总结", "分辨率", "缩放", "尺寸", "介绍", "解释", "为什么", "怎么",
                         "翻译", "意思", "区别", "?", "？",
                     )
-                    final_is_answer = bool(decision.is_answer_card) or any(k in user_goal for k in q_kws)
+                    # 三层分层：只有极简短操作回执（如“已打开微信”<=18字）不弹大框；但凡稍长或需要解释/查资料一律弹可拖动大框！
+                    is_trivial_receipt = (
+                        final_msg.startswith(("已打开", "已成功打开", "已完成", "已关闭", "已切换", "已保存", "已搜索", "任务已完成"))
+                        and len(final_msg) <= 18
+                        and ("\n" not in final_msg)
+                    )
+                    final_is_answer = (not is_trivial_receipt) and (
+                        bool(decision.is_answer_card)
+                        or (focus_virt_rect is not None and len(final_msg) >= 6)
+                        or len(final_msg) >= 22
+                        or ("\n" in final_msg)
+                        or any(k in user_goal for k in q_kws)
+                    )
                     self._last_step_narration = final_msg[:36]
+                    done_mem_id = self.memory.record_step(
+                        task_id=tracer.task_id,
+                        step_index=turn_index,
+                        fg_process=before_snap.fg_process,
+                        fg_title=before_snap.fg_title,
+                        goal=user_goal,
+                        action_summary=f"done:{final_msg[:40]}",
+                        ocr_lines=ocr_lines,
+                        image_path=before_path or "",
+                    )
+                    if len(final_msg) >= 8:
+                        self.memory.record_fact(
+                            f"[{user_goal[:24]}] {final_msg}",
+                            source_window=f"{before_snap.fg_process}:{before_snap.fg_title[:20]}",
+                            mem_id=done_mem_id,
+                        )
                     tracer.log_event(
                         "task_done",
                         {
@@ -1136,6 +1495,37 @@ class AgentOrchestrator:
                     active_zoom = None
                     continue
 
+                if decision.action == "recall_memory":
+                    consecutive_recalls += 1
+                    if consecutive_recalls > 2:
+                        feedback_from_prev = "已连续回溯 2 次记忆，请直接使用已有信息在当前界面执行下一步物理操作！"
+                    else:
+                        rec = self.memory.recall(
+                            decision.memory_query or user_goal,
+                            include_image=decision.memory_include_image,
+                        )
+                        tracer.log_event(
+                            "memory_recalled",
+                            {
+                                "step": turn_index,
+                                "query": (decision.memory_query or user_goal)[:80],
+                                "include_image": decision.memory_include_image,
+                                "found": rec.found,
+                                "matched_ids": rec.matched_ids,
+                                "has_image": rec.image is not None,
+                                "model_ms": round(decision.latency_ms, 1),
+                                "prompt_tokens": decision.prompt_tokens,
+                                "completion_tokens": decision.completion_tokens,
+                            },
+                        )
+                        feedback_from_prev = rec.text_for_model
+                        pending_recalled_image = rec.image
+                        self._emit_state("thinking", f"🧠 已调取历史记忆：{','.join(rec.matched_ids) or '摘要'}…")
+                    active_zoom = None
+                    continue
+
+                consecutive_recalls = 0
+
                 if decision.action == "zoom_grid":
                     if decision.norm_x is not None and decision.norm_y is not None:
                         center_v = frame.to_virtual(
@@ -1184,6 +1574,17 @@ class AgentOrchestrator:
                     )
 
                 def _sub_sig(sd: ModelDecision) -> str:
+                    if sd.action == "draw_strokes" and (sd.strokes or sd.circles or sd.rects):
+                        n_tot = len(sd.strokes or []) + len(sd.circles or []) + len(sd.rects or [])
+                        if sd.strokes:
+                            s0 = sd.strokes[0][0]
+                            se = sd.strokes[-1][-1]
+                            return f"draw_strokes:n{n_tot}:{int(s0[0]*100)},{int(s0[1]*100)}->{int(se[0]*100)},{int(se[1]*100)}"
+                        if sd.circles:
+                            c0 = sd.circles[0]
+                            return f"draw_strokes:c{n_tot}:{int(c0[0]*100)},{int(c0[1]*100)},r{int(c0[2]*100)}"
+                        r0 = (sd.rects or [(0.0, 0.0, 0.0, 0.0)])[0]
+                        return f"draw_strokes:r{n_tot}:{int(r0[0]*100)},{int(r0[1]*100)}"
                     pos, _, _ = self._resolve_target(sd, elements_by_id, frame, active_zoom)
                     if pos is not None:
                         # 统一按真实物理坐标量化签名，彻底堵住 OCR 编号 23/24 来回跳动绕过熔断！
@@ -1262,6 +1663,7 @@ class AgentOrchestrator:
                         task_state_block=task_state.to_prompt_block(turn_index),
                         recent_actions=recent_action_notes,
                         stall_reason=stall_reason_str,
+                        active_corrections=active_corrections,
                     )
                     if cv is None:
                         return "CONTINUE"
@@ -1321,6 +1723,75 @@ class AgentOrchestrator:
                         last_missed_pos = None
                         feedback_from_prev = f"视觉裁判裁定旧动作无效，强制换路：{cv.advice}"
                     return "CONTINUE"
+
+                # v3.8.2 错误坐标死区硬拦截（彻底根治“经常重复点同一错位置却死不改正”！）
+                first_sub = sub_actions[0]
+                if (
+                    first_sub.action in ("click", "double_click", "right_click")
+                    and first_pos_chk is not None
+                    and not new_correction
+                ):
+                    vx_c, vy_c = first_pos_chk
+                    already_banned = any(
+                        bh == before_snap.fg_hwnd and ((vx_c - bx) ** 2 + (vy_c - by) ** 2) <= (38 ** 2)
+                        for bh, bx, by, _ in banned_click_zones
+                    )
+                    near_recent_no_nav = any(
+                        rh == before_snap.fg_hwnd
+                        and (not r_changed_win)
+                        and ((vx_c - rx) ** 2 + (vy_c - ry) ** 2) <= (38 ** 2)
+                        for rh, rx, ry, _rlbl, r_changed_win in recent_clicks[-3:]
+                    )
+                    if already_banned or near_recent_no_nav:
+                        nx_b = int(round(((vx_c - frame.origin_x) / float(max(1, frame.width))) * 1000))
+                        ny_b = int(round(((vy_c - frame.origin_y) / float(max(1, frame.height))) * 1000))
+                        if not already_banned:
+                            banned_click_zones.append((before_snap.fg_hwnd, vx_c, vy_c, f"({nx_b},{ny_b})"))
+                            if len(banned_click_zones) > 6:
+                                banned_click_zones = banned_click_zones[-6:]
+                        # 自动从真实 UIA/OCR 元素列表里检索与模型意图相符、且远离错误点的真实候选控件！
+                        intent_text = f"{first_sub.intent_label or ''} {decision.thought or ''}"
+                        cand_hints: List[str] = []
+                        for el_c in fused:
+                            if not el_c.name or len(el_c.name.strip()) < 2:
+                                continue
+                            ex_c, ey_c = el_c.center
+                            if ((ex_c - vx_c) ** 2 + (ey_c - vy_c) ** 2) <= (45 ** 2):
+                                continue
+                            nm = el_c.name.strip()
+                            if (nm in intent_text) or any(
+                                kw in nm and kw in intent_text
+                                for kw in ("画笔", "铅笔", "水彩", "形状", "颜色", "大小", "旋转", "文件", "属性", "确定", "保存", "最大化", "关闭", "搜索", "新建")
+                            ):
+                                ex1000 = int(round(((ex_c - frame.origin_x) / float(max(1, frame.width))) * 1000))
+                                ey1000 = int(round(((ey_c - frame.origin_y) / float(max(1, frame.height))) * 1000))
+                                cand_hints.append(f"[{el_c.id}]「{nm}」@{ex1000},{ey1000}")
+                                if len(cand_hints) >= 3:
+                                    break
+                        tracer.log_event(
+                            "dead_zone_click_blocked",
+                            {
+                                "step": turn_index,
+                                "pos": [vx_c, vy_c],
+                                "norm_1000": [nx_b, ny_b],
+                                "already_banned": already_banned,
+                                "candidates": cand_hints,
+                                "model_ms": round(decision.latency_ms, 1),
+                            },
+                        )
+                        cand_str = f" 请立刻核对并改点真实候选元素：{' / '.join(cand_hints)}！" if cand_hints else " 请大幅移开坐标或核对元素列表真实编号/改用快捷键！"
+                        feedback_from_prev = (
+                            f"⛔ 代码硬拦截：你刚已经点过 ({nx_b},{ny_b}) 却没有达到预期效果（极可能点歪到旁边无关图标，例如误点了「形状/五边形」而非「画笔」！）"
+                            f"已将 ({nx_b},{ny_b}) 周围 40px 划为【红叉 BAN 禁点区】，绝不允许再点此处！{cand_str}"
+                        )
+                        self._emit_state("thinking", f"🛡 拦下重复误点 ({nx_b},{ny_b})，强制纠偏换目标…")
+                        if already_banned or len([b for b in banned_click_zones if b[0] == before_snap.fg_hwnd]) >= 2:
+                            c_res = _invoke_visual_critic(
+                                f"执行手反复点击错误禁点坐标 ({nx_b},{ny_b}) 未改正，请肉眼指出真正目标的 0~1000 准确坐标或元素编号，严禁指回 ({nx_b},{ny_b})！"
+                            )
+                            if c_res in ("BREAK_DONE", "BREAK_STOP"):
+                                break
+                        continue
 
                 # 跨 CONFIRMED 的 2/3 步乒乓循环硬熔断 + 看图 Visual Critic 裁决
                 pp_guard = sm.check_pingpong_cycle(stable_sig)
@@ -1382,11 +1853,14 @@ class AgentOrchestrator:
                 batch_notes: List[str] = []
                 last_exec_res: ActionResult = ActionResult(True, "DISPATCHED")
                 last_target_pos: Optional[Tuple[int, int]] = None
+                last_stroke_bbox: Optional[Tuple[int, int, int, int]] = None
+                last_stroke_count: int = 0
                 last_target_el: Optional[UnifiedElement] = None
                 last_clicked_popup: bool = False
                 last_risk: RiskDecision = RiskDecision("GREEN", False, (), "")
                 last_action_obj: ModelDecision = sub_actions[0]
                 executed_any = False
+                cur_batch_fg_title = before_snap.fg_title
 
                 t_exec_all = time.perf_counter()
                 for sub_idx, sub_dec in enumerate(sub_actions):
@@ -1428,6 +1902,10 @@ class AgentOrchestrator:
                     last_risk = risk
                     last_action_obj = sub_dec
                     last_target_pos = target_pos
+                    if sub_dec.action == "draw_strokes" and hud_rect is not None:
+                        hx, hy, hw, hh = hud_rect
+                        last_stroke_bbox = (hx, hy, hx + hw, hy + hh)
+                        last_stroke_count = len(sub_dec.strokes or []) + len(sub_dec.circles or []) + len(sub_dec.rects or [])
                     if target_el is not None:
                         last_target_el = target_el
                     if sub_dec.action == "click" and target_pos is not None:
@@ -1488,14 +1966,14 @@ class AgentOrchestrator:
                             feedback_from_prev = f"触发安全拦截（{guard.reason}），等待用户继续。"
                             break
 
-                    label = sub_dec.intent_label or f"{sub_dec.action}"
-                    self._emit_highlight(fallback_rect, label, "act")
-
+                    label = (sub_dec.intent_label or f"{sub_dec.action}").strip()
+                    # 普通点击不再画屏幕方框；仅在需要高危弹窗确认时高亮目标框！
                     if need_confirm and not reconfirm_already_approved:
+                        self._emit_highlight(fallback_rect, label, "act")
                         choice = self._wait_for_user_confirm(fallback_rect, risk.summary)
                         if choice == "cancel":
                             tracer.log_event("high_risk_cancelled", {"step": turn_index, "summary": risk.summary})
-                            self._emit_state("paused", "已取消高危动作，请在输入框纠偏或继续")
+                            self._emit_state("paused", "已取消高危动作")
                             self.pause()
                             feedback_from_prev = f"用户拒绝了高危动作（{label}），请换其他方案或询问用户。"
                             break
@@ -1507,45 +1985,57 @@ class AgentOrchestrator:
                             break
                         if self.safety_guard:
                             self.safety_guard.arm(grace_ms=700)
+                        self._emit_clear()
 
                     if self._stop_evt.is_set() or self._pause_evt.is_set():
                         break
 
-                    batch_tag = f"({sub_idx + 1}/{len(sub_actions)}) " if len(sub_actions) > 1 else ""
-                    act_icon = {
-                        "click": "🖱",
-                        "double_click": "🖱",
-                        "right_click": "🖱",
-                        "drag": "✋",
-                        "scroll": "📜",
-                        "type_text": "⌨",
-                        "hotkey": "⌨",
-                    }.get(sub_dec.action, "⚡")
-                    narr = f"{act_icon} {batch_tag}{label}"
-                    self._last_step_narration = label[:32]
-                    self._emit_state("acting", narr)
+                    short_step = label[:20]
+                    self._last_step_narration = short_step
+                    self._emit_state("acting", short_step)
                     sm.mark_dispatched(fp, is_high_risk=need_confirm, counts_as_action=True)
 
-                    exec_res = self._execute_primitive(
-                        sub_dec,
-                        target_pos,
-                        frame,
-                        before_snap.visible_hwnds,
-                        label=label,
-                        target_el=(target_el or last_target_el),
-                        fg_title=before_snap.fg_title,
-                    )
+                    self._physically_acting = True
+                    try:
+                        exec_res = self._execute_primitive(
+                            sub_dec,
+                            target_pos,
+                            frame,
+                            before_snap.visible_hwnds,
+                            label=label,
+                            target_el=(target_el or last_target_el),
+                            fg_title=cur_batch_fg_title,
+                        )
+                    finally:
+                        self._physically_acting = False
                     last_exec_res = exec_res
                     executed_any = True
                     batch_notes.append(f"{sub_dec.action}({label})={exec_res.status}")
 
                     if not exec_res.ok:
                         break
-                    # 连招之间安全间隔：type_text 后接 enter 给 140ms 确保地址栏/输入框提交粘贴内容，其余 65ms
+                    # 连招之间安全门控：
+                    # 1) 若刚按了 Win+R 且后面要输入命令：实时轮询确认「运行 / Run」窗真正拿到焦点才继续打字，绝不盲打！
+                    # 2) type_text 后接 enter 给 185ms 确保地址栏/输入框完成粘贴同步，其余 65ms
                     if sub_idx < len(sub_actions) - 1:
                         next_act = sub_actions[sub_idx + 1]
-                        if sub_dec.action == "type_text" and next_act.action == "hotkey":
-                            time.sleep(0.14)
+                        if sub_dec.action == "hotkey" and _is_win_r_hotkey(sub_dec.keys):
+                            run_ready = False
+                            run_deadline = time.monotonic() + 1.2
+                            while time.monotonic() < run_deadline and not self._stop_evt.is_set():
+                                time.sleep(0.06)
+                                cur_sn = capture_semantic_snapshot()
+                                t_low = (cur_sn.fg_title or "").strip().lower()
+                                if cur_sn.fg_hwnd != before_snap.fg_hwnd and ("运行" in t_low or t_low == "run" or t_low.startswith("run ")):
+                                    cur_batch_fg_title = cur_sn.fg_title
+                                    time.sleep(0.09)
+                                    run_ready = True
+                                    break
+                            if not run_ready:
+                                batch_notes.append("aborted_run_dialog_not_focused")
+                                break
+                        elif sub_dec.action == "type_text" and next_act.action == "hotkey":
+                            time.sleep(0.185)
                         else:
                             time.sleep(0.065)
 
@@ -1565,15 +2055,34 @@ class AgentOrchestrator:
                     and any(k.lower() in ("enter", "return") for k in (last_action_obj.keys or []))
                 )
                 is_app_launch_enter = is_enter_key and any(
-                    w in (before_snap.fg_title or "").lower() for w in ("搜索", "search", "开始", "start", "运行", "run")
+                    w in (cur_batch_fg_title or "").lower() for w in ("搜索", "search", "开始", "start", "运行", "run")
                 )
-                wait_page = is_browser and (last_act_type == "click" or is_enter_key)
+                is_run_dialog_ok_click = (
+                    last_act_type == "click"
+                    and any(w in (cur_batch_fg_title or "").lower() for w in ("运行", "run"))
+                    and any(w in (last_target_el.name if last_target_el else "") for w in ("确定", "OK", "ok"))
+                )
+                media_toggle_mode = _detect_media_toggle_mode(
+                    user_goal=user_goal,
+                    active_corrections=active_corrections,
+                    action_obj=last_action_obj,
+                    fg_process=before_snap.fg_process,
+                    fg_title=before_snap.fg_title,
+                )
+                wait_page = is_browser and (last_act_type == "click" or is_enter_key) and (not media_toggle_mode)
                 wait_win_event = (
                     (last_act_type == "hotkey" and _is_dialog_trigger_hotkey(last_action_obj.keys))
                     or (last_act_type == "click" and last_clicked_popup)
                 )
-                if last_act_type == "double_click" or is_app_launch_enter:
-                    hw_ms, poll_ms, mw_ms = 420, 80, 1200
+                if media_toggle_mode in ("pause", "play"):
+                    # 媒体播/停开关：先等 170ms 生效，再隔 230ms 对比两帧画面动态率，100% 物理实证视频已冻结或仍在播放！
+                    hw_ms, poll_ms, mw_ms = 170, 230, 860
+                elif last_act_type == "double_click" or is_app_launch_enter or is_run_dialog_ok_click:
+                    # 启动全新 Win11 UWP/桌面应用（如画图/记事本/Chrome）多给 620ms 首屏渲染，避免拍到半白壳窗！
+                    hw_ms, poll_ms, mw_ms = 620, 80, 1500
+                elif last_act_type == "draw_strokes":
+                    # 画布落墨与鼠标同步渲染，70ms 极速稳定即可进入下一轮
+                    hw_ms, poll_ms, mw_ms = 70, 50, 320
                 elif last_act_type == "right_click":
                     hw_ms, poll_ms, mw_ms = 340, 70, 900
                 elif wait_win_event:
@@ -1619,9 +2128,38 @@ class AgentOrchestrator:
                     origin_x=frame.origin_x,
                     origin_y=frame.origin_y,
                     target_pos=last_target_pos,
+                    stroke_bbox_virtual=last_stroke_bbox,
+                    stroke_count=last_stroke_count,
                     baseline_motion_ratio=settle_res.center_motion_ratio,
+                    post_settle_diff=settle_res.last_diff,
                     is_dynamic_screen=settle_res.is_dynamic_screen,
+                    media_toggle_mode=media_toggle_mode,
                 )
+                if last_action_obj.action == "draw_strokes" and ver.status == "CONFIRMED":
+                    draw_strokes_turns += 1
+                if last_action_obj.action in ("click", "double_click", "right_click") and last_target_pos is not None:
+                    changed_win_or_popup = (
+                        after_snap.fg_hwnd != before_snap.fg_hwnd
+                        or after_snap.fg_title != before_snap.fg_title
+                        or bool(after_snap.visible_hwnds - before_snap.visible_hwnds)
+                    )
+                    recent_clicks.append(
+                        (
+                            before_snap.fg_hwnd,
+                            last_target_pos[0],
+                            last_target_pos[1],
+                            last_action_obj.intent_label or last_action_obj.action,
+                            changed_win_or_popup,
+                        )
+                    )
+                    if len(recent_clicks) > 6:
+                        recent_clicks = recent_clicks[-6:]
+                    if ver.status == "UNKNOWN" and ver.local_frame_diff < 0.003:
+                        nx_u = int(round(((last_target_pos[0] - frame.origin_x) / float(max(1, frame.width))) * 1000))
+                        ny_u = int(round(((last_target_pos[1] - frame.origin_y) / float(max(1, frame.height))) * 1000))
+                        banned_click_zones.append((before_snap.fg_hwnd, last_target_pos[0], last_target_pos[1], f"({nx_u},{ny_u})"))
+                        if len(banned_click_zones) > 6:
+                            banned_click_zones = banned_click_zones[-6:]
                 update_verified_task_state(
                     task_state,
                     action_type=last_action_obj.action,
@@ -1663,12 +2201,27 @@ class AgentOrchestrator:
                         f" 【视觉复核：下张图里的洋红空心准星环 ({mx_1000},{my_1000}) 标出了上次点击位置（圆心完全留空），"
                         "请先看清圆心内控件是否已生效；若确未点中再按 0~1000 调整坐标或直接改用快捷键！】"
                     )
-                feedback_from_prev = batch_prefix + ver.summary_for_model + san_note + micro_change_note + miss_note
+                draw_conv_note = ""
+                if in_drawing_mode and draw_strokes_turns >= 4:
+                    draw_conv_note = (
+                        f" 【绘画收敛提醒】已完成 {draw_strokes_turns} 轮画布落墨，请认真审视画布："
+                        "若主体、轮廓与关键细节已完整呈现，请本步直接返回 done 交卷，切勿再反复叠画细节！"
+                    )
+                feedback_from_prev = batch_prefix + ver.summary_for_model + san_note + micro_change_note + miss_note + draw_conv_note
 
-                # 连续 2 步 UNKNOWN 且有最新终帧时，直接唤起看图 Visual Critic 裁决（如识别 B 站视频其实已在播直接 DONE！）
+                # 连续 2 步 UNKNOWN，或绘画超过 7 轮落墨尚未收尾时，唤起看图 Visual Critic 裁决（支持自动验收交卷 DONE！）
                 critic_broke = False
-                if unknown_streak >= 2 and after_img is not None:
-                    unknown_streak = 0
+                should_draw_check = in_drawing_mode and draw_strokes_turns >= 7 and not draw_convergence_checked
+                if (unknown_streak >= 2 or should_draw_check) and after_img is not None:
+                    stall_why = (
+                        f"已完成 {draw_strokes_turns} 轮画布落墨，请核实画作是否已达完工标准可直接 DONE 交卷"
+                        if should_draw_check
+                        else "连续 2 步操作返回 UNKNOWN（无明显 OS 状态变化）"
+                    )
+                    if should_draw_check:
+                        draw_convergence_checked = True
+                    else:
+                        unknown_streak = 0
                     c_img = after_img
                     cv = run_visual_critic(
                         self.client,
@@ -1677,7 +2230,8 @@ class AgentOrchestrator:
                         window_context=f"[{after_snap.fg_process}] {after_snap.fg_title}",
                         task_state_block=task_state.to_prompt_block(turn_index),
                         recent_actions=recent_action_notes,
-                        stall_reason="连续 2 步操作返回 UNKNOWN（无明显 OS 状态变化）",
+                        stall_reason=stall_why,
+                        active_corrections=active_corrections,
                     )
                     if cv is not None:
                         tracer.log_event(
@@ -1696,6 +2250,10 @@ class AgentOrchestrator:
                             final_ok = True
                             final_msg = cv.message or "视觉复核确认目标已达成"
                             self._last_step_narration = final_msg[:36]
+                            self.memory.record_fact(
+                                f"[{user_goal[:24]}] {final_msg}",
+                                source_window=f"{after_snap.fg_process}:{after_snap.fg_title[:20]}",
+                            )
                             tracer.log_event("task_done", {"step": turn_index, "message": final_msg, "source": "visual_critic"})
                             self._emit_cursor("hide", 0, 0, "")
                             self._emit_clear()
@@ -1727,7 +2285,17 @@ class AgentOrchestrator:
                     self._emit_state("paused", "🛡️ 目标是管理员权限窗口（UIPI 拦截），请您手动点击后点继续")
                     self.pause()
 
-                # 11. 落盘完整 JSONL Trace
+                # 11. 同步沉淀步骤原始 OCR/原图到跨任务 ComputerMemory，并落盘完整 JSONL Trace
+                self.memory.record_step(
+                    task_id=tracer.task_id,
+                    step_index=turn_index,
+                    fg_process=before_snap.fg_process,
+                    fg_title=before_snap.fg_title,
+                    goal=user_goal,
+                    action_summary="; ".join(batch_notes),
+                    ocr_lines=ocr_lines,
+                    image_path=before_path or "",
+                )
                 tracer.log_step(
                     StepTraceRecord(
                         task_id=tracer.task_id,
@@ -1792,7 +2360,6 @@ class AgentOrchestrator:
             uia_client.stop()
             perc_pool.shutdown(wait=False)
             # v3.5 保留跨任务 Keep-Alive 连接池（绝不在任务结束后 close，消除下个任务 S01 重复建连！）
-            self.planner.close()
             release_all_modifiers()
             self._emit_cursor("hide", 0, 0, "")
             if self.safety_guard:
@@ -1811,6 +2378,10 @@ class AgentOrchestrator:
             tracer.close()
             self._last_task_summary = f"上一轮刚结束的任务：「{user_goal[:80]}」→ 结果：{final_msg[:100]}"
             self._last_task_ended_at = time.time()
+            self._current_goal = ""
+            if final_ok:
+                self._stopped_goal = ""
+                self._stopped_note = ""
             if self.on_finished:
                 self.on_finished(final_ok, final_msg, final_is_answer)
 
@@ -1892,6 +2463,11 @@ class AgentOrchestrator:
                 int(decision.end_norm_y * frame.height),
             )
             return drag(target_pos[0], target_pos[1], ex, ey, on_cursor_frame=on_frame, should_abort=abort_fn)
+        if act == "draw_strokes":
+            phys_strokes = _expand_draw_decision_to_phys_strokes(decision, frame)
+            if not phys_strokes:
+                return ActionResult(False, "DEFINITE_FAIL", "missing draw_strokes points or shapes")
+            return draw_strokes(phys_strokes, on_cursor_frame=on_frame, should_abort=abort_fn)
         if act == "scroll":
             pos = target_pos or frame.to_virtual(frame.width // 2, frame.height // 2)
             delta = decision.scroll_delta if decision.scroll_delta is not None else -600
@@ -1910,9 +2486,7 @@ class AgentOrchestrator:
                 if not c_res.ok:
                     return c_res
                 time.sleep(0.06)
-            cx, cy = target_pos if target_pos is not None else get_cursor_pos()
-            preview = (decision.text or "").replace("\n", " ")[:14]
-            self._emit_cursor("typing", cx, cy, f"输入：{preview}" if preview else "正在输入…")
+            # 不再把 AI 光标挪到用户真实鼠标位置，也不在光标旁弹文字胶囊
             # clear_first 安全护栏：仅在已确认的单行输入框/运行框/另存为框才允许先 Ctrl+A+Backspace，防止误清空正文！
             safe_clear = False
             if decision.clear_first:
@@ -1923,8 +2497,5 @@ class AgentOrchestrator:
             res = type_text(decision.text or "", prefer_clipboard=True, paste_wait_ms=220, clear_before=safe_clear)
             return res
         if act == "hotkey":
-            cx, cy = get_cursor_pos()
-            kdesc = "+".join(decision.keys or [])
-            self._emit_cursor("typing", cx, cy, f"按键：{kdesc}")
             return hotkey(decision.keys or [])
         return ActionResult(False, "DEFINITE_FAIL", f"unsupported primitive: {act}")

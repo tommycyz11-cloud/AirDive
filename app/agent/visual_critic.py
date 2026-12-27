@@ -27,9 +27,9 @@ from app.agent.model_client import (
 
 
 _CRITIC_SYSTEM_PROMPT = """你是 Windows 桌面操控的【视觉卡壳裁决专家】。
-执行手在当前画面连续卡壳或触发循环熔断。请**仔细肉眼观察附带的最新截图**与状态摘要，只从以下 4 种裁决中选 1 个，严格输出 1 个极简 JSON：
-1. verdict="DONE"：目标其实在当前画面已经达成了（例如视频时间轴在推进/动态画面已激活、窗口已居中、页面已就绪），无需再点！填 message。
-2. verdict="TRY_ALT"：当前路径不通，基于你亲眼看到的截图给 1 句明确换路指令（<=45字，如改用快捷键 Win+S 搜索 / Win+方向键调整窗口 / 换菜单），填 advice。
+执行手在当前画面连续卡壳、触发循环熔断或需要阶段验收。请**仔细肉眼观察附带的最新截图**与用户最新纠偏约束，只从以下 4 种裁决中选 1 个，严格输出 1 个极简 JSON：
+1. verdict="DONE"：目标其实在当前画面已经达成了（例如视频时间轴在推进/动态画面已激活、窗口已居中、页面已就绪；或画画任务已经把主体、轮廓与关键细节如虾身/虾须/虾腿/虾眼或车身/车窗/双轮/车灯完整画好），无需再继续叠画！填 message。**红线：画画任务若画布仅有一两笔或明显缺核心部位，严禁返回 DONE，必须返回 TRY_ALT 指导继续用 draw_strokes 画完！**
+2. verdict="TRY_ALT"：当前路径不通，基于你亲眼看到的截图给 1 句明确换路指令（<=45字，**必须严格服从【用户最新纠偏约束】，例如用户要求用水彩/毛笔就绝不能建议换铅笔！** 严禁建议 Alt+N,P,D 这种多字母顺序按键序列），填 advice。
 3. verdict="ZOOM"：目标纯图标太小看不清状态（如 14px 播放/暂停图标），给出 0~1000 整数坐标 zoom_x, zoom_y 放大 3 倍核实。
 4. verdict="ASK_USER"：确认桌面上/当前目录确实不存在用户要找的文件，或确实需要用户回答补充信息，填 message（如实说明你看到了哪些相近文件）。
 
@@ -86,14 +86,20 @@ def run_visual_critic(
     task_state_block: str,
     recent_actions: List[str],
     stall_reason: str,
+    active_corrections: Optional[List[str]] = None,
 ) -> Optional[VisualCriticVerdict]:
     """用当前视觉客户端看图裁决卡壳（共用进程级 Keep-Alive 连接池，0 额外建连开销）。"""
     try:
         data_url, _ = encode_image_data_url(image, max_edge=1024, lossless=False)
         hist_text = "\n".join(f"- {a}" for a in recent_actions[-6:])
+        corr_block = ""
+        if active_corrections:
+            corr_block = "\n【用户最新纠偏约束（最高优先级，严禁违背！）】\n" + "\n".join(
+                f"- {c}" for c in active_corrections[-3:]
+            )
         user_text = (
-            f"【用户目标】{user_goal}\n"
-            f"【卡壳原因】{stall_reason}\n"
+            f"【用户目标】{user_goal}{corr_block}\n"
+            f"【卡壳/验收原因】{stall_reason}\n"
             f"【前台窗口】{window_context}\n"
             f"【当前已验证工作记忆】{task_state_block}\n"
             f"【最近操作记录】\n{hist_text}"

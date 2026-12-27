@@ -25,6 +25,7 @@ import os
 from pathlib import Path
 import re
 import ssl
+import sys
 import threading
 import time
 import urllib.parse
@@ -33,14 +34,17 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 from app.agent.model_client import (
     ModelConfig,
+    MultimodalModelClient,
     _Socks5HTTPSConnection,
     _extract_best_json_dict,
     _open_socks5_socket,
+    is_socket_alive,
+    strip_model_display,
 )
-from app.agent.planner import ThinkingBrainClient
 from app.voice.sensevoice_asr import (
     SenseVoiceLocalASR,
     classify_local_fast_intent,
+    correct_asr_with_context,
     has_barge_in_cue,
     is_hard_stop_utterance,
 )
@@ -52,11 +56,19 @@ VOICE_ENGINE_PRESETS = {
     "gemini_live": "Gemini Live 全双工原生实时语音（WebSocket · 极速流式对话）",
 }
 
+VOICE_ENGINE_PRESETS_EN = {
+    "vad_gemini": "Local CPU SenseVoice-Small (20ms) + Barge-In + Neural TTS (Fastest · Recommended)",
+    "gemini_live": "Gemini Live Full-Duplex Native Audio (WebSocket Streaming)",
+}
+
 
 VOICE_ROUTER_PROMPT = """你是 Windows 桌面语音总指挥。只转写本次音频里清晰的人声！
 规则：
 1. 若音频仅为杂音/键盘/点击/呼吸/空白，或属于电脑外放的视频台词、AI 播报回声、非对助手发出的自言自语（如“接下来看一下”），必须返回 intent:"ignore", transcript:""，严禁编造或复述旧指令！
-2. chat：知识问答/闲聊/问进度（不动鼠标）；知识/总结设 show_answer_card:true 并填 answer_text。
+2. chat（三层信息严格分层——极其重要！）：
+   - 球下小框只放极简状态；你嘴里说的 `reply` 要**比小框多、比大框少**（自然精炼中文口语，约 15~42 字，概括核心结论，绝不照念长文/列点/代码）；
+   - 大文字框 `answer_text` 放**完整清晰的文字反馈**（不必与口语 `reply` 逐字相同！可更详尽、有条理或含具体数据）；
+   - `show_answer_card`：只有极简单的一句寒暄/确认（如“你好”“好的”）才设 `false`；**但凡回答稍微长一点、需要解释、科普、查资料、对比、列步骤或给建议，一律设 `show_answer_card:true` 并认真写好 `answer_text`！**
 3. run_task：桌面空闲时整理用户要做的清晰指令放 task_text，reply 给 1 句简短回应。
    - 重要中文语义对齐：用户说“放大页面 / 把页面放大 / 窗口放大 / 将这个页面全屏 / 全屏”（非视频播放场景）时，意指**最大化当前窗口（不要用 F11 无边框全屏，也不要改网页字体缩放）**，请明确整理为“最大化当前窗口”；仅当用户明确说“放大字体/网页缩放/放大显示比例”时才整理为缩放。
 4. steer：任务运行中用户明确对助手开口插话时，把新要求放 task_text，并同时标出 steer_type：
@@ -65,13 +77,27 @@ VOICE_ROUTER_PROMPT = """你是 Windows 桌面语音总指挥。只转写本次�
    - REPLACE_GOAL（明确放弃旧目标改做全新任务，如“是长沙的天气不是上海的”“改成打开B站”，此时 task_text 只写干净新目标！）
    - **否定纠错铁律**：只要听到用户说“不是XX / 我说错了 / 搞错了 / 别查XX”，绝对禁止把旧目标 XX 再填回 task_text！若听清了新目标 Y 必须用 REPLACE_GOAL 并填 Y；若没听清 Y 是什么但确定用户否定了当前目标，必须返回 intent:"stop" 立刻叫停并简短反问用户要改成什么！
 5. stop：清晰听到“停/别动/取消/算了/stop/我说错了（未说清替代目标）”。
-6. 常见热词纠音（结合当前目标上下文）：TXT、HTML、DOCX、PDF、PPT、Excel、Word、QQ、微信、Chrome、Edge、Bilibili、记事本、另存为、桌面、工作周报、长沙、上海、北京、广州、深圳、杭州、南京、成都、武汉。
+6. **上下文智能纠错（核心）**：用户输入来自实时语音转写，常有中文同音别字（如把“结业报告”听成“检页/结页/结约/结验报告”、把“另存为”听成“另存回去”、把“工作周报”听成“工作州报”、把“第一页的标题”听成“第一的标题”）。请结合【当前窗口】【当前目标】【近期记忆】先主动猜出并修正为最符合语境的准确中文词，再填入 task_text！
+7. 常见热词纠音：TXT、HTML、DOCX、PDF、PPT、Excel、Word、QQ、微信、Chrome、Edge、Bilibili、记事本、另存为、桌面、工作周报、结业报告、长沙、上海、北京、广州、深圳、杭州、南京、成都、武汉。
 严格只输出 1 个 JSON：
-{"transcript":"原话","intent":"chat|run_task|steer|stop|ignore","steer_type":"REFINE|UNDO|REPLACE_GOAL","reply":"1句简短口语","task_text":"清晰执行指令","show_answer_card":false,"answer_text":"独立问答完整文字"}"""
+{"transcript":"纠错后原话","intent":"chat|run_task|steer|stop|ignore","steer_type":"REFINE|UNDO|REPLACE_GOAL","reply":"1句简短口语","task_text":"清晰执行指令","show_answer_card":false,"answer_text":"独立问答完整文字"}"""
 
 
 _NORM_ECHO_RE = re.compile(r"[^\w\u4e00-\u9fff]+")
 _NEGATION_REJECT_KWS = ("不是", "说错了", "我说错", "搞错了", "弄错了", "不对", "不要查", "不要搜", "别查", "别搜", "别打开")
+
+
+def _summarize_spoken_reply(text: str, max_chars: int = 44) -> str:
+    """将偏长的回答压缩为自然口语播报稿（比球下小框丰富、比大框详细文字精炼，按自然标点收口不硬截半个词）。"""
+    s = re.sub(r"\s+", " ", (text or "").replace("\n", " ")).strip()
+    if len(s) <= max_chars:
+        return s
+    head = s[:max_chars]
+    for sep in ("。", "！", "？", "；", "，", ".", "!", "?"):
+        pos = head.rfind(sep)
+        if pos >= 14:
+            return head[: pos + 1]
+    return head.rstrip("，,、 ") + "。"
 
 
 def is_rejected_old_goal_loop(
@@ -115,9 +141,15 @@ def is_tts_self_echo(
     since_tts_ms: float,
     *,
     intent: str = "",
-    window_ms: float = 5000.0,
+    window_ms: float = 3500.0,
 ) -> bool:
-    """判定刚刚识别出的语音是否为 AI 自身 TTS 播报后的扬声器尾音回声（绝不误拦 stop 急停与正常新指令）。"""
+    """判定刚刚识别出的语音是否为 AI 自身 TTS 播报后的扬声器尾音回声（绝不误拦 stop 急停与含新信息的真人指令）。
+
+    关键修正（v3.6.2）：
+    1. 仅比对原始转写 `transcript`（绝不比对 LLM 扩写后的 `task_text`，避免扩写词撞上旧 TTS 误杀真人新指令！）；
+    2. 新字抢救：若用户原话里有 >=3 个未出现在 TTS 里的全新字符且新字占比 >=35%（如“一页的标题更改一个字体”含“更/个/字/体”），
+       判定为真实真人新指令，绝不误判为回声！
+    """
     if intent == "stop":
         return False
     if since_tts_ms < 0.0 or since_tts_ms > window_ms:
@@ -125,20 +157,21 @@ def is_tts_self_echo(
     tts_norm = _norm_echo_text(last_tts_text)
     if len(tts_norm) < 4:
         return False
-    for cand_raw in (transcript, task_text):
-        cand = _norm_echo_text(cand_raw)
-        if len(cand) < 3:
-            continue
-        if cand in tts_norm:
-            return True
-        # 2-gram 重叠率 + 核心字覆盖率双判：拦截“已为您搜索并打开上海天气…”->“打开浏览器搜索上海天气”
-        cand_bi = {cand[i : i + 2] for i in range(len(cand) - 1)}
-        tts_bi = {tts_norm[i : i + 2] for i in range(len(tts_norm) - 1)}
-        if cand_bi and (len(cand_bi & tts_bi) / float(len(cand_bi))) >= 0.50:
-            return True
-        char_overlap = sum(1 for ch in cand if ch in tts_norm) / float(len(cand))
-        if len(cand) >= 4 and char_overlap >= 0.72:
-            return True
+    cand = _norm_echo_text(transcript)
+    if len(cand) < 3:
+        return False
+    if cand in tts_norm:
+        return True
+    novel_chars = [ch for ch in cand if ch not in tts_norm]
+    if len(novel_chars) >= 3 and (len(novel_chars) / float(len(cand))) >= 0.35:
+        return False
+    cand_bi = {cand[i : i + 2] for i in range(len(cand) - 1)}
+    tts_bi = {tts_norm[i : i + 2] for i in range(len(tts_norm) - 1)}
+    if cand_bi and (len(cand_bi & tts_bi) / float(len(cand_bi))) >= 0.50:
+        return True
+    char_overlap = sum(1 for ch in cand if ch in tts_norm) / float(len(cand))
+    if len(cand) >= 4 and char_overlap >= 0.72:
+        return True
     return False
 
 
@@ -186,7 +219,9 @@ class VoiceSessionManager:
         on_speech_start: Optional[Callable[[], None]] = None,
         is_keyboard_typing: Optional[Callable[[], bool]] = None,
         is_waiting_for_answer: Optional[Callable[[], bool]] = None,
+        has_focus_region: Optional[Callable[[], bool]] = None,
         get_task_context: Optional[Callable[[], Tuple[bool, bool, str, str]]] = None,
+        get_screen_context: Optional[Callable[[], Tuple[str, str, str]]] = None,
         voice_log_path: Optional[str] = None,
         local_asr: Optional[SenseVoiceLocalASR] = None,
     ) -> None:
@@ -199,15 +234,26 @@ class VoiceSessionManager:
         self.on_speech_start = on_speech_start
         self.is_keyboard_typing = is_keyboard_typing
         self.is_waiting_for_answer = is_waiting_for_answer
+        self.has_focus_region = has_focus_region
         self.get_task_context = get_task_context
-        repo_root = str(Path(__file__).resolve().parents[2])
+        self.get_screen_context = get_screen_context
+        repo_root = (
+            str(Path(sys.executable).resolve().parent)
+            if getattr(sys, "frozen", False)
+            else str(Path(__file__).resolve().parents[2])
+        )
         default_log = str(Path(repo_root) / "trace" / "voice.jsonl")
         self._voice_log_path = voice_log_path or default_log
         self._voice_log_lock = threading.Lock()
-        self._local_asr = local_asr if local_asr is not None else SenseVoiceLocalASR(project_root=repo_root)
+        self._local_asr = (
+            local_asr
+            if local_asr is not None
+            else SenseVoiceLocalASR(project_root=repo_root, language=model_config.voice_language)
+        )
 
         self.tts = NaturalTTSEngine(
             voice=model_config.voice_tts_voice,
+            rate=model_config.voice_tts_rate,
             proxy_url=model_config.proxy_url,
             on_level=self._on_tts_level,
             on_speaking_changed=self._on_tts_speaking_changed,
@@ -222,7 +268,6 @@ class VoiceSessionManager:
         self._last_dispatched_sig: Tuple[str, float] = ("", 0.0)
         self._recent_steers: Deque[Tuple[str, float]] = deque(maxlen=8)
         self.last_steer_type: str = ""
-        self._brain = ThinkingBrainClient(model_config)
         self._ssl_ctx = ssl.create_default_context()
         # 持久 Keep-Alive 音频连接（避免每说一句都重做 600ms 的 SOCKS5+TLS 握手！）
         self._audio_conn: Optional[http.client.HTTPSConnection] = None
@@ -230,6 +275,8 @@ class VoiceSessionManager:
         self._audio_conn_last_used: float = 0.0
         self._audio_conn_lock = threading.Lock()
         self._fast_audio_model_ok: bool = True
+        self._text_router_client: Optional[MultimodalModelClient] = None
+        self._text_router_client_key: Tuple[str, str, str, str] = ("", "", "", "")
 
     @property
     def is_mic_active(self) -> bool:
@@ -241,13 +288,35 @@ class VoiceSessionManager:
 
     def update_model_config(self, config: ModelConfig) -> None:
         was_active = self._mic_active
-        engine_changed = config.voice_engine != self.model_config.voice_engine
+        engine_changed = (
+            config.voice_engine != self.model_config.voice_engine
+            or config.proxy_url != self.model_config.proxy_url
+        )
         self.model_config = config
-        self._brain.update_config(config)
-        self.tts.update_config(voice=config.voice_tts_voice, proxy_url=config.proxy_url)
+        self._text_router_client = None
+        self._text_router_client_key = ("", "", "", "")
+        self._close_audio_conn()
+        self._local_asr.set_language(config.voice_language)
+        self.tts.update_config(
+            voice=config.voice_tts_voice,
+            rate=config.voice_tts_rate,
+            proxy_url=config.proxy_url,
+        )
+        self.tts.set_muted(not bool(config.voice_speaker_enabled))
         if was_active and engine_changed:
             self.stop_mic()
             self.start_mic()
+
+    def preview_tts_voice(
+        self,
+        voice: str,
+        rate: str = "+6%",
+        on_status: Optional[Callable[[str, str], None]] = None,
+    ) -> None:
+        self.tts.preview_voice_async(voice=voice, rate=rate, on_status=on_status)
+
+    def stop_preview_tts(self) -> None:
+        self.tts.stop_preview()
 
     def set_speaker_enabled(self, enabled: bool) -> None:
         self.tts.set_muted(not bool(enabled))
@@ -311,7 +380,6 @@ class VoiceSessionManager:
     def shutdown(self) -> None:
         self.stop_mic()
         self._close_audio_conn()
-        self._brain.close()
 
     def _close_audio_conn(self) -> None:
         with self._audio_conn_lock:
@@ -324,11 +392,29 @@ class VoiceSessionManager:
                 self._audio_conn_key = None
                 self._audio_conn_last_used = 0.0
 
-    def _get_audio_conn(self, host: str, port: int, proxy_url: str) -> http.client.HTTPSConnection:
+    def _get_audio_conn(
+        self,
+        host: str,
+        port: int,
+        proxy_url: str,
+        *,
+        timeout: float = 6.5,
+    ) -> http.client.HTTPSConnection:
         key = (host, port, proxy_url)
         idle_s = time.monotonic() - self._audio_conn_last_used if self._audio_conn_last_used > 0 else 999.0
-        max_idle = 12.0 if proxy_url else 25.0
-        if self._audio_conn is not None and self._audio_conn_key == key and idle_s <= max_idle:
+        # 复用前经 is_socket_alive 零耗时检测半开连接；代理下缩短复用窗至 5.0s 防 Netch 静默断链
+        max_idle = 5.0 if proxy_url else 20.0
+        if (
+            self._audio_conn is not None
+            and self._audio_conn_key == key
+            and idle_s <= max_idle
+            and is_socket_alive(self._audio_conn.sock)
+        ):
+            try:
+                if self._audio_conn.sock is not None:
+                    self._audio_conn.sock.settimeout(timeout)
+            except Exception:
+                pass
             return self._audio_conn
         if self._audio_conn is not None:
             try:
@@ -339,10 +425,10 @@ class VoiceSessionManager:
         if proxy_url.lower().startswith(("socks5://", "socks5h://")):
             pp = urllib.parse.urlparse(proxy_url)
             conn: http.client.HTTPSConnection = _Socks5HTTPSConnection(
-                host, port, pp.hostname or "127.0.0.1", pp.port or 1080, 14.0, self._ssl_ctx
+                host, port, pp.hostname or "127.0.0.1", pp.port or 1080, timeout, self._ssl_ctx
             )
         else:
-            conn = http.client.HTTPSConnection(host, port, timeout=14.0, context=self._ssl_ctx)
+            conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=self._ssl_ctx)
         conn.connect()
         self._audio_conn = conn
         self._audio_conn_key = key
@@ -435,14 +521,17 @@ class VoiceSessionManager:
         return key, proxy
 
     def _resolve_audio_model(self) -> str:
-        """语音路由优先使用最新极速低价模型 gemini-3.5-flash-lite（gemini-2.5-flash 已下线 404），404 自动回退主模型。"""
-        if self._fast_audio_model_ok:
-            return "gemini-3.5-flash-lite"
+        """开源适配：优先复用当前 Gemini 配置模型（若本身已是轻量 flash 模型则直接用，否则仅在未失败过时尝试 flash-lite 并在 404 时永久回退主模型）。"""
         cfg = self.model_config
-        if cfg.provider == "gemini" and cfg.model.strip():
-            return cfg.model.strip()
-        prof = (cfg.provider_profiles or {}).get("gemini") or {}
-        return str(prof.get("model", "")).strip() or "gemini-3-flash-preview"
+        cfg_model = strip_model_display(cfg.model) if cfg.provider == "gemini" else ""
+        if not cfg_model:
+            prof = (cfg.provider_profiles or {}).get("gemini") or {}
+            cfg_model = strip_model_display(str(prof.get("model", "")))
+        if cfg_model and "lite" in cfg_model.lower():
+            return cfg_model
+        if self._fast_audio_model_ok and cfg_model and "gemini-3" in cfg_model.lower():
+            return "gemini-3.5-flash-lite"
+        return cfg_model or "gemini-2.5-flash"
 
     # ── 引擎 1：本地自适应高准 VAD + Gemini 原生音频理解 + 晓晓自然语音 ────
 
@@ -485,13 +574,8 @@ class VoiceSessionManager:
             self._finish_mic_exit()
             return
 
-        self._emit_state(
-            "listening",
-            "🎤 本地 20ms 极速语音已开麦（可随时打断插话 · 喊「停」秒停）"
-            if self._local_asr.is_available
-            else "🎤 已开麦（自然对话中，说句话即可聊天或指挥电脑）",
-        )
-        pre_roll: Deque[bytes] = deque(maxlen=12)  # ~360ms 预录防吞首字
+        self._emit_state("listening", "")
+        pre_roll: Deque[bytes] = deque(maxlen=10)  # ~300ms 预录防吞首字
         barge_buf: Deque[bytes] = deque(maxlen=38)  # ~1.14s 播报中抢话监测缓冲
         barge_frames_since_chk = 0
         barge_rms_max = 0.0
@@ -500,6 +584,8 @@ class VoiceSessionManager:
         speech_frames = 0
         silence_frames = 0
         mid_stop_frames = 0
+        live_preview_frames = 0
+        last_preview_text = ""
         peak_rms = 0.0
         ambient_rms = 0.008
         start_streak = 0
@@ -593,8 +679,10 @@ class VoiceSessionManager:
                                 speech_frames = len(speech_buf)
                                 silence_frames = 0
                                 mid_stop_frames = 0
+                                live_preview_frames = 0
+                                last_preview_text = ""
                                 peak_rms = max(rms, 0.06)
-                                self._emit_state("listening", "🎙 已打断播报，继续说…")
+                                self._emit_state("listening", b_text[:28] if b_text else "")
                                 self._safe_trigger_speech_start()
                                 continue
                     continue
@@ -630,18 +718,23 @@ class VoiceSessionManager:
                     last_level_emit = now
 
                 task_running = False
+                is_acting_now = False
                 if self.get_task_context:
                     try:
-                        task_running = bool(self.get_task_context()[0])
+                        tctx = self.get_task_context()
+                        task_running = bool(tctx[0])
+                        is_acting_now = bool(tctx[4]) if len(tctx) >= 5 else False
                     except Exception:
                         task_running = False
+                        is_acting_now = False
 
-                base_thresh = max(0.014, min(0.068, ambient_rms * 2.6 + 0.006))
-                # 任务执行期间提高开口门限防键鼠点击声/风扇声/外放误触发假纠偏
-                threshold = base_thresh * 1.35 if task_running else base_thresh
-                req_start_frames = 3 if task_running else 2
-                min_utt_ms = 420 if self._local_asr.is_loaded else (600 if task_running else 480)
-                end_silence_frames = 12 if self._local_asr.is_loaded else 14
+                base_thresh = max(0.013, min(0.065, ambient_rms * 2.5 + 0.0055))
+                # v3.8.2 仅在键鼠物理动作瞬间轻抬 1.15x 防点击杂音；AI 思考等待云端期间保持 100% 全灵敏度，开口 60ms 即刻收音！
+                threshold = base_thresh * 1.15 if is_acting_now else base_thresh
+                req_start_frames = 2
+                min_utt_ms = 260 if self._local_asr.is_loaded else (520 if is_acting_now else 420)
+                # 自适应句尾静音：短口令（<720ms 如“停/清空/全屏”）270ms 秒出；多字长句 450ms 兼顾连贯与极低延迟！
+                end_silence_frames = (15 if speech_frames >= 24 else 9) if self._local_asr.is_loaded else 13
 
                 if not in_speech:
                     pre_roll.append(chunk)
@@ -653,6 +746,8 @@ class VoiceSessionManager:
                             speech_frames = len(speech_buf)
                             silence_frames = 0
                             mid_stop_frames = 0
+                            live_preview_frames = 0
+                            last_preview_text = ""
                             peak_rms = rms
                             start_streak = 0
                             # MiniSkydive 同款全双工预感知：你刚开口瞬间，后台立即并行抓屏 + UIA + OCR！
@@ -666,6 +761,7 @@ class VoiceSessionManager:
                     speech_buf.append(chunk)
                     speech_frames += 1
                     mid_stop_frames += 1
+                    live_preview_frames += 1
                     if rms > peak_rms:
                         peak_rms = rms
                     if rms > threshold * 0.72:
@@ -673,31 +769,38 @@ class VoiceSessionManager:
                     else:
                         silence_frames += 1
 
-                    # 2. 50ms 说话中途流式本地急停（任务运行中一喊“停/别动/取消”立刻截断，不等静音停顿！）
+                    # 2. 边说边显实时转写 + 50ms 说话中途流式急停（每 ~330ms 本地 25ms CPU 轻量刷新圆球下方小胶囊！）
                     if (
-                        task_running
-                        and self._local_asr.is_loaded
-                        and speech_frames >= 14
-                        and mid_stop_frames >= 12
+                        self._local_asr.is_loaded
+                        and speech_frames >= 12
+                        and live_preview_frames >= 11
                     ):
+                        live_preview_frames = 0
                         mid_stop_frames = 0
                         try:
+                            p_slice = speech_buf[-60:] if len(speech_buf) > 60 else speech_buf
                             p_text, p_ms = self._local_asr.transcribe_pcm16(
-                                b"".join(speech_buf[-36:]), self.SAMPLE_RATE
+                                b"".join(p_slice), self.SAMPLE_RATE
                             )
                         except Exception:
                             p_text, p_ms = "", 0.0
-                        if is_hard_stop_utterance(p_text):
-                            in_speech = False
-                            speech_buf.clear()
-                            speech_frames = 0
-                            silence_frames = 0
-                            peak_rms = 0.0
-                            pre_roll.clear()
-                            self._emit_level(0.0)
-                            self._dispatch_local_stop(p_text, asr_ms=p_ms, reason="mid_speech_50ms_stop")
-                            _flush_stale_audio(time.monotonic() - 0.05)
-                            continue
+                        if p_text:
+                            if task_running and is_hard_stop_utterance(p_text):
+                                in_speech = False
+                                speech_buf.clear()
+                                speech_frames = 0
+                                silence_frames = 0
+                                peak_rms = 0.0
+                                pre_roll.clear()
+                                self._emit_level(0.0)
+                                self._dispatch_local_stop(p_text, asr_ms=p_ms, reason="mid_speech_50ms_stop")
+                                _flush_stale_audio(time.monotonic() - 0.05)
+                                continue
+                            if p_text != last_preview_text and not is_tts_self_echo(
+                                p_text, p_text, self.tts.last_spoken_text, self.tts.time_since_spoke_ms()
+                            ):
+                                last_preview_text = p_text
+                                self._emit_state("listening", p_text[:28])
 
                     # 静音满 360ms（本地 SenseVoice 12 帧）或单句达 14 秒自动截断识别
                     if silence_frames >= end_silence_frames or speech_frames >= 460:
@@ -768,7 +871,7 @@ class VoiceSessionManager:
         if not self.tts.is_muted:
             self.tts.speak_async("好的，已停止。")
         if self._mic_active:
-            self._emit_state("listening", f"⏹ 已秒停（{asr_ms:.0f}ms）")
+            self._emit_state("listening", "已停止")
 
     def _process_utterance_wav(
         self,
@@ -788,11 +891,18 @@ class VoiceSessionManager:
             except Exception:
                 pass
         waiting_ans = bool(self.is_waiting_for_answer and self.is_waiting_for_answer())
+        focus_active = bool(self.has_focus_region and self.has_focus_region())
+        fg_proc, fg_title, mem_hint = ("", "", "")
+        if self.get_screen_context:
+            try:
+                fg_proc, fg_title, mem_hint = self.get_screen_context()
+            except Exception:
+                pass
 
         # ── 优先路径 A：本地 CPU SenseVoice-Small int8（20~50ms，0 音频 Token！） ──
         if self._local_asr.is_available and self._local_asr.ensure_loaded():
             try:
-                local_text, asr_ms = self._local_asr.transcribe_pcm16(pcm_bytes, self.SAMPLE_RATE)
+                raw_local_text, asr_ms = self._local_asr.transcribe_pcm16(pcm_bytes, self.SAMPLE_RATE)
             except Exception as e:
                 self._log_voice_event(
                     {
@@ -801,9 +911,9 @@ class VoiceSessionManager:
                         "status": f"error:local_asr:{str(e)[:100]}",
                     }
                 )
-                local_text, asr_ms = "", 0.0
+                raw_local_text, asr_ms = "", 0.0
 
-            if not local_text or len(local_text.strip()) < 1:
+            if not raw_local_text or len(raw_local_text.strip()) < 1:
                 self._log_voice_event(
                     {
                         "engine": "sensevoice_local",
@@ -818,6 +928,19 @@ class VoiceSessionManager:
                 if self._mic_active:
                     self._emit_state("listening", "")
                 return
+
+            # 0ms 上下文同音纠错（结合当前窗口标题/任务目标/跨任务记忆自动修“检页/结约/结验报告->结业报告”等）
+            local_text, asr_fixes = correct_asr_with_context(
+                raw_local_text,
+                fg_title=fg_title,
+                fg_process=fg_proc,
+                current_goal=cur_goal,
+                memory_hint=mem_hint,
+            )
+
+            # 50ms 听完立刻把你说的原话显示在圆球下方小胶囊里（不加多余前缀）
+            if local_text and (not is_tts_self_echo(local_text, local_text, last_tts_text, tts_since_ms)):
+                self._emit_state("listening", local_text[:30])
 
             # 本地 0ms 回声自检（绝不拦截硬急停）
             if (not is_hard_stop_utterance(local_text)) and is_tts_self_echo(
@@ -839,7 +962,37 @@ class VoiceSessionManager:
                     self._emit_state("listening", "")
                 return
 
-            # 0ms 本地快路径分类（急停 / 问答回复 / 明确换目标 / 明确桌面操作 -> 零云端等待！）
+            # 0ms 框选聚焦直通：用户已框选重点区域时，任何有效语音提示词（哪怕“这是啥/翻译一下/点这里”）
+            # 都直接跳过无图的纯文本路由，0ms 携框选高清特写交给视觉主模型精读并猜测意图！
+            if focus_active and (not task_running) and (not waiting_ans) and (not is_hard_stop_utterance(local_text)):
+                clean_f = re.sub(r"[\s，。！？,.!?]+", "", local_text)
+                if len(clean_f) >= 2:
+                    self._dispatch_routed_result(
+                        intent="run_task",
+                        steer_type="",
+                        transcript=local_text,
+                        reply="",
+                        task_text=local_text,
+                        show_card=False,
+                        answer_text="",
+                        base_log={
+                            "engine": "sensevoice_focus_region_direct",
+                            "model": self._local_asr.loaded_model_name or "sensevoice-int8",
+                            "audio_ms": audio_ms,
+                            "asr_ms": asr_ms,
+                            "router_ms": 0.0,
+                            "transcript": local_text[:160],
+                            "intent": "run_task",
+                            "task_text": local_text[:160],
+                        },
+                        task_running=False,
+                        cur_goal="",
+                        tts_since_ms=tts_since_ms,
+                        last_tts_text=last_tts_text,
+                    )
+                    return
+
+            # 0ms 本地快路径分类（急停 / 问答回复 / 局部改属性 / 明确换目标 / 明确桌面操作 -> 零云端等待！）
             fast = classify_local_fast_intent(
                 local_text,
                 task_running=task_running,
@@ -847,6 +1000,27 @@ class VoiceSessionManager:
                 current_goal=cur_goal,
             )
             if fast is not None:
+                fast_log: Dict[str, Any] = {
+                    "engine": "sensevoice_local_fast",
+                    "model": self._local_asr.loaded_model_name or "sensevoice-int8",
+                    "audio_ms": audio_ms,
+                    "peak_rms": round(peak_rms, 4),
+                    "ambient_rms": round(ambient_rms, 4),
+                    "task_running": task_running,
+                    "task_goal": cur_goal[:80],
+                    "tts_since_ms": tts_since_ms if tts_since_ms < 1e8 else -1,
+                    "asr_ms": asr_ms,
+                    "router_ms": 0.0,
+                    "fast_reason": fast.reason,
+                    "transcript": local_text[:160],
+                    "intent": fast.intent,
+                    "steer_type": fast.steer_type,
+                    "reply": fast.reply[:120],
+                    "task_text": fast.task_text[:160],
+                }
+                if asr_fixes:
+                    fast_log["asr_raw"] = raw_local_text[:120]
+                    fast_log["asr_fixes"] = asr_fixes
                 self._dispatch_routed_result(
                     intent=fast.intent,
                     steer_type=fast.steer_type,
@@ -855,24 +1029,7 @@ class VoiceSessionManager:
                     task_text=fast.task_text,
                     show_card=False,
                     answer_text=fast.reply,
-                    base_log={
-                        "engine": "sensevoice_local_fast",
-                        "model": self._local_asr.loaded_model_name or "sensevoice-int8",
-                        "audio_ms": audio_ms,
-                        "peak_rms": round(peak_rms, 4),
-                        "ambient_rms": round(ambient_rms, 4),
-                        "task_running": task_running,
-                        "task_goal": cur_goal[:80],
-                        "tts_since_ms": tts_since_ms if tts_since_ms < 1e8 else -1,
-                        "asr_ms": asr_ms,
-                        "router_ms": 0.0,
-                        "fast_reason": fast.reason,
-                        "transcript": local_text[:160],
-                        "intent": fast.intent,
-                        "steer_type": fast.steer_type,
-                        "reply": fast.reply[:120],
-                        "task_text": fast.task_text[:160],
-                    },
+                    base_log=fast_log,
                     task_running=task_running,
                     cur_goal=cur_goal,
                     tts_since_ms=tts_since_ms,
@@ -880,12 +1037,21 @@ class VoiceSessionManager:
                 )
                 return
 
-            # 模糊/闲聊/知识问答 -> 仅发极短纯文本给轻量路由（~120 tokens，比传 WAV 快 3 倍省 10 倍！）
-            self._emit_state("thinking", f"🎙 「{local_text[:18]}」理解中…")
-            model_used = self._resolve_audio_model()
+            # 模糊/闲聊/知识问答 -> 圆球下方简洁显示 Thinking...，并按当前服务商自适应直连纯文本路由！
+            self._emit_state("thinking", "Thinking...")
+            model_used = (
+                strip_model_display(self.model_config.model)
+                if self.model_config.provider != "gemini"
+                else self._resolve_audio_model()
+            )
             t0 = time.perf_counter()
             try:
-                res = self._call_gemini_text_router(local_text)
+                res = self._call_gemini_text_router(
+                    local_text,
+                    fg_process=fg_proc,
+                    fg_title=fg_title,
+                    memory_hint=mem_hint,
+                )
             except Exception as e:
                 router_ms = round((time.perf_counter() - t0) * 1000.0, 1)
                 self._log_voice_event(
@@ -899,10 +1065,45 @@ class VoiceSessionManager:
                         "status": f"error:{str(e)[:120]}",
                     }
                 )
-                self._emit_state("listening", f"⚠️ 意图路由网络抖动：{str(e)[:60]}")
+                err_l = str(e).lower()
+                fb_msg = "模型响应超时，请稍后再试" if ("timeout" in err_l or "timed out" in err_l) else f"模型断连：{str(e)[:36]}"
+                self._emit_state("reconnecting", fb_msg)
                 return
             router_ms = round((time.perf_counter() - t0) * 1000.0, 1)
             if not res or self._stop_evt.is_set():
+                clean_utt = re.sub(r"[\s，。！？,.!?]+", "", local_text)
+                # 路由返回空/非 JSON 兜底：若用户明显说出了具体桌面操作指令（非单字语气词），绝不静默丢弃！
+                action_cues = ("打开", "关闭", "关掉", "画", "加", "补", "改", "删", "点", "搜", "查", "暂停", "播放", "放大", "全屏", "保存", "帮我", "给我", "把")
+                if (
+                    not self._stop_evt.is_set()
+                    and len(clean_utt) >= 4
+                    and any(c in clean_utt for c in action_cues)
+                ):
+                    fb_intent = "steer" if task_running else "run_task"
+                    self._dispatch_routed_result(
+                        intent=fb_intent,
+                        steer_type="REFINE" if task_running else "",
+                        transcript=local_text,
+                        reply="",
+                        task_text=local_text,
+                        show_card=False,
+                        answer_text="",
+                        base_log={
+                            "engine": "sensevoice_router_empty_fallback",
+                            "model": model_used,
+                            "audio_ms": audio_ms,
+                            "asr_ms": asr_ms,
+                            "router_ms": router_ms,
+                            "transcript": local_text[:160],
+                            "intent": fb_intent,
+                            "task_text": local_text[:160],
+                        },
+                        task_running=task_running,
+                        cur_goal=cur_goal,
+                        tts_since_ms=tts_since_ms,
+                        last_tts_text=last_tts_text,
+                    )
+                    return
                 self._log_voice_event(
                     {
                         "engine": "sensevoice_plus_text_router",
@@ -914,15 +1115,20 @@ class VoiceSessionManager:
                     }
                 )
                 if self._mic_active:
-                    self._emit_state("listening", "🎤 继续聆听中…")
+                    self._emit_state("listening", "")
                 return
             intent = str(res.get("intent", "ignore")).strip().lower()
             steer_type = str(res.get("steer_type", "")).strip().upper()
             transcript = local_text
             reply = str(res.get("reply", "")).strip()
             task_text = str(res.get("task_text", "")).strip()
-            show_card = bool(res.get("show_answer_card", False)) or (intent == "chat" and len(reply) >= 14)
             answer_text = str(res.get("answer_text", "")).strip() or reply
+            # 三层信息分层：但凡稍微长一点或需要解释的回答一律弹可拖动大框；口语 reply 始终保持精炼（比小框多、比大框少）
+            show_card = bool(res.get("show_answer_card", False)) or (
+                intent == "chat" and (len(answer_text) >= 20 or "\n" in answer_text)
+            )
+            if show_card and len(reply) > 48:
+                reply = _summarize_spoken_reply(reply)
             self._dispatch_routed_result(
                 intent=intent,
                 steer_type=steer_type,
@@ -956,7 +1162,7 @@ class VoiceSessionManager:
             return
 
         # ── 回退路径 B：本地模型缺失时自动回退云端 Gemini WAV 音频理解 ──
-        self._emit_state("thinking", "🎙 正在听懂你的话…")
+        self._emit_state("thinking", "Thinking...")
         wav_bytes = _pcm16_to_wav_bytes(pcm_bytes, self.SAMPLE_RATE)
         model_used = self._resolve_audio_model()
         t0 = time.perf_counter()
@@ -978,7 +1184,9 @@ class VoiceSessionManager:
                     "status": f"error:{str(e)[:120]}",
                 }
             )
-            self._emit_state("listening", f"⚠️ 语音识别网络抖动：{str(e)[:60]}")
+            err_l = str(e).lower()
+            fb_msg = "模型响应超时，请稍后再试" if ("timeout" in err_l or "timed out" in err_l) else f"模型断连：{str(e)[:36]}"
+            self._emit_state("reconnecting", fb_msg)
             return
         router_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
@@ -998,7 +1206,7 @@ class VoiceSessionManager:
                 }
             )
             if self._mic_active:
-                self._emit_state("listening", "🎤 继续聆听中…")
+                self._emit_state("listening", "")
             return
 
         intent = str(res.get("intent", "ignore")).strip().lower()
@@ -1006,8 +1214,18 @@ class VoiceSessionManager:
         transcript = str(res.get("transcript", "")).strip()
         reply = str(res.get("reply", "")).strip()
         task_text = str(res.get("task_text", "")).strip()
-        show_card = bool(res.get("show_answer_card", False)) or (intent == "chat" and len(reply) >= 14)
         answer_text = str(res.get("answer_text", "")).strip() or reply
+        # 若用户已框选重点区域，音频路由没有看图能力，凡识别到有效话语均升级为带框选图的多模态视觉精读！
+        if focus_active and (not task_running) and intent == "chat" and len(transcript) >= 2:
+            intent = "run_task"
+            task_text = transcript
+            reply = ""
+            answer_text = ""
+        show_card = bool(res.get("show_answer_card", False)) or (
+            intent == "chat" and (len(answer_text) >= 20 or "\n" in answer_text)
+        )
+        if show_card and len(reply) > 48:
+            reply = _summarize_spoken_reply(reply)
 
         self._dispatch_routed_result(
             intent=intent,
@@ -1098,20 +1316,6 @@ class VoiceSessionManager:
             self._recent_steers.append((core, now_t))
         self._last_dispatched_sig = (sig, now_t)
 
-        # 若用户为“思考/问答脑”单独指定了独立模型（如 deepseek-flash），纯知识问答交由独立思考脑高速作答（省 Gemini 额度！）
-        if (
-            intent == "chat"
-            and show_card
-            and self.model_config.planner_enabled
-            and self.model_config.planner_provider not in ("", "same")
-            and self._brain.enabled
-            and not any(w in transcript for w in ("做到哪", "哪步", "进度", "现在在干嘛"))
-        ):
-            b_reply, b_ans, _b_ms = self._brain.answer_question(transcript)
-            if b_ans:
-                reply = b_reply or reply
-                answer_text = b_ans
-
         # 仅把纯 chat 问答记进对话历史，绝不把 steer/run_task 塞进历史污染下次音频识别！
         if intent == "chat" and transcript:
             self._chat_history.append((transcript, answer_text[:100]))
@@ -1128,15 +1332,20 @@ class VoiceSessionManager:
                 pass
 
         if self._mic_active and not self.tts.is_speaking:
-            self._emit_state("listening", f"💬 {reply[:28]}" if reply else f"🎤 {transcript[:28]}")
+            self._emit_state("listening", transcript[:30] if transcript else "")
 
-    def _call_gemini_text_router(self, transcript: str) -> Optional[Dict[str, Any]]:
-        """供本地 SenseVoice 识别后的模糊/闲聊句走极短纯文本意图路由（零音频上传、~120 tokens、成本降 10 倍）。"""
-        api_key, proxy_url = self._resolve_gemini_credentials()
-        if not api_key:
-            return {"transcript": transcript, "intent": "run_task", "task_text": transcript, "reply": ""}
-        model_name = self._resolve_audio_model()
-
+    def _call_gemini_text_router(
+        self,
+        transcript: str,
+        *,
+        fg_process: str = "",
+        fg_title: str = "",
+        memory_hint: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """开源适配语音纯文本意图路由：
+        - 优先直走用户当前激活服务商（Kimi / DeepSeek / 通义 / 腾讯 / Ollama / 自定义 OpenAI 兼容接口均直接复用主连接池，零跨代理延迟与断连！）；
+        - 仅当主服务商就是 Gemini（或未配当前服务商 Key 但有 Gemini Key）时走 Google 原生 REST。
+        """
         is_running, is_paused, cur_goal, cur_step = (False, False, "", "")
         if self.get_task_context:
             try:
@@ -1149,14 +1358,46 @@ class VoiceSessionManager:
                 pass
 
         ctx_lines = [f"状态:{'运行中' if is_running else ('已暂停' if is_paused else '空闲')}"]
+        if fg_process or fg_title:
+            ctx_lines.append(f"当前窗口:[{fg_process}] {fg_title[:50]}")
         if cur_goal:
             ctx_lines.append(f"当前目标:{cur_goal[:90]}")
         if cur_step:
             ctx_lines.append(f"刚做完:{cur_step[:32]}")
+        if memory_hint:
+            ctx_lines.append(f"近期记忆:{memory_hint[:180]}")
         if not is_running and self._chat_history:
             hist = "; ".join(f"U:{u[:24]}/A:{a[:32]}" for u, a in list(self._chat_history)[-3:])
             ctx_lines.append(f"近聊:{hist}")
-        ctx_lines.append(f"用户刚说（本地ASR转写）：{transcript}")
+        ctx_lines.append(f"用户刚说（本地ASR转写，可能有同音错字，请结合上下文猜准原意）：{transcript}")
+
+        # 路径 1（开源适配核心）：若用户当前选的是非 Gemini 服务商且已配置 Key（或本地自建网关），复用持久客户端直连当前服务商！
+        active_is_local = (self.model_config.base_url or "").strip().lower().startswith(
+            ("http://127.0.0.1", "http://localhost")
+        )
+        if self.model_config.provider != "gemini" and (self.model_config.api_key.strip() or active_is_local):
+            ck = (
+                self.model_config.provider,
+                self.model_config.base_url,
+                self.model_config.model,
+                self.model_config.proxy_url,
+            )
+            if self._text_router_client is None or self._text_router_client_key != ck:
+                self._text_router_client = MultimodalModelClient(self.model_config)
+                self._text_router_client_key = ck
+            txt_out, _ = self._text_router_client.chat_text(
+                VOICE_ROUTER_PROMPT, "\n".join(ctx_lines), max_tokens=512, json_mode=True
+            )
+            parsed_active = _extract_best_json_dict(txt_out)
+            if parsed_active:
+                parsed_active.setdefault("transcript", transcript)
+                return parsed_active
+            return None
+
+        api_key, proxy_url = self._resolve_gemini_credentials()
+        if not api_key:
+            return {"transcript": transcript, "intent": "run_task", "task_text": transcript, "reply": ""}
+        model_name = self._resolve_audio_model()
 
         def _make_req(m_name: str) -> Tuple[str, bytes]:
             gen_cfg: Dict[str, Any] = {
@@ -1185,10 +1426,11 @@ class VoiceSessionManager:
         req_path, body = _make_req(model_name)
 
         last_err: Optional[Exception] = None
-        for attempt in range(2):
+        for attempt in range(3):
             try:
+                t_out = 6.5 if attempt == 0 else 8.5
                 with self._audio_conn_lock:
-                    conn = self._get_audio_conn(host, port, proxy_url)
+                    conn = self._get_audio_conn(host, port, proxy_url, timeout=t_out)
                     conn.request("POST", req_path, body=body, headers=headers)
                     resp = conn.getresponse()
                     raw = resp.read().decode("utf-8", errors="replace")
@@ -1201,6 +1443,19 @@ class VoiceSessionManager:
                 if resp.status >= 400:
                     raise RuntimeError(f"HTTP {resp.status}: {raw[:220]}")
                 data = json.loads(raw)
+                usage = data.get("usageMetadata") or {}
+                try:
+                    from app.trace.usage_tracker import record_token_usage
+
+                    record_token_usage(
+                        provider="gemini",
+                        model=model_name,
+                        prompt_tokens=int(usage.get("promptTokenCount", 0) or 0),
+                        completion_tokens=int(usage.get("candidatesTokenCount", 0) or 0),
+                        source="voice",
+                    )
+                except Exception:
+                    pass
                 cands = data.get("candidates") or []
                 if not cands:
                     return None
@@ -1214,8 +1469,8 @@ class VoiceSessionManager:
             except Exception as e:
                 last_err = e
                 self._close_audio_conn()
-                if attempt == 0:
-                    time.sleep(0.20)
+                if attempt < 2:
+                    time.sleep(0.16)
         if last_err:
             raise last_err
         return None
@@ -1303,6 +1558,19 @@ class VoiceSessionManager:
                 if resp.status >= 400:
                     raise RuntimeError(f"HTTP {resp.status}: {raw[:220]}")
                 data = json.loads(raw)
+                usage = data.get("usageMetadata") or {}
+                try:
+                    from app.trace.usage_tracker import record_token_usage
+
+                    record_token_usage(
+                        provider="gemini",
+                        model=model_name,
+                        prompt_tokens=int(usage.get("promptTokenCount", 0) or 0),
+                        completion_tokens=int(usage.get("candidatesTokenCount", 0) or 0),
+                        source="voice",
+                    )
+                except Exception:
+                    pass
                 cands = data.get("candidates") or []
                 if not cands:
                     return None
@@ -1328,7 +1596,7 @@ class VoiceSessionManager:
         try:
             asyncio.run(self._run_gemini_live_async())
         except Exception as e:
-            self._emit_state("idle", f"❌ Gemini Live 连接异常（可在 ⚙ 切回本地高准 VAD）：{str(e)[:80]}")
+            self._emit_state("reconnecting", f"Live 语音断连（可在设置切本地语音）：{str(e)[:40]}")
         finally:
             self.tts.close_live_stream()
             self._finish_mic_exit()

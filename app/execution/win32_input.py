@@ -16,7 +16,7 @@ from ctypes import wintypes
 import math
 import time
 from dataclasses import dataclass
-from typing import AbstractSet, Callable, Iterable, Optional, Tuple
+from typing import AbstractSet, Callable, Iterable, Optional, Sequence, Tuple
 
 from app.core.dpi import enable_per_monitor_dpi_v2, physical_to_normalized_virtual
 
@@ -594,6 +594,62 @@ def has_open_popup_menu(exclude_pid: int = 0) -> bool:
     return found
 
 
+_AI_VIRTUAL_POS: Optional[Tuple[int, int]] = None
+_MODIFIER_VKS = {0x10, 0xA0, 0xA1, 0x11, 0xA2, 0xA3, 0x12, 0xA4, 0xA5, 0x5B, 0x5C}
+
+
+def animate_ai_cursor_only(
+    x: int,
+    y: int,
+    *,
+    on_cursor_frame: Optional[Callable[[int, int], None]] = None,
+    should_abort: Optional[Callable[[], bool]] = None,
+    max_duration_ms: int = 185,
+) -> ActionResult:
+    """v3.9.1 Skydive 解耦丝滑滑行：独立虚拟起点（绝不借道用户真实鼠标）+ 密集采样帧呈现优雅消散拖尾。"""
+    global _AI_VIRTUAL_POS
+    if _AI_VIRTUAL_POS is not None:
+        sx, sy = _AI_VIRTUAL_POS
+    else:
+        # 首次出现从目标附近轻盈滑入，完全独立于用户真实光标位置
+        sx, sy = max(24, int(x) - 86), max(24, int(y) + 54)
+    dist = math.hypot(x - sx, y - sy)
+    if dist <= 10.0 or on_cursor_frame is None:
+        _AI_VIRTUAL_POS = (int(x), int(y))
+        if on_cursor_frame:
+            try:
+                on_cursor_frame(int(x), int(y))
+            except Exception:
+                pass
+        return ActionResult(True, "DISPATCHED", actual_pos=(int(x), int(y)))
+
+    dur_ms = min(max_duration_ms, max(105, int(75 + dist * 0.085)))
+    steps = max(12, min(22, int(dur_ms / 8)))
+    step_sleep = (dur_ms / 1000.0) / float(steps)
+
+    try:
+        on_cursor_frame(sx, sy)
+    except Exception:
+        pass
+
+    for i in range(1, steps + 1):
+        if should_abort and should_abort():
+            return ActionResult(False, "ABORTED_YIELD", "human mouse takeover during AI cursor glide", get_cursor_pos())
+        t = i / float(steps)
+        ease = 1.0 - (1.0 - t) ** 3
+        cx = round(sx + (x - sx) * ease)
+        cy = round(sy + (y - sy) * ease)
+        _AI_VIRTUAL_POS = (cx, cy)
+        try:
+            on_cursor_frame(cx, cy)
+        except Exception:
+            pass
+        if i < steps:
+            time.sleep(step_sleep)
+    _AI_VIRTUAL_POS = (int(x), int(y))
+    return ActionResult(True, "DISPATCHED", actual_pos=(int(x), int(y)))
+
+
 def smooth_move_mouse(
     x: int,
     y: int,
@@ -602,12 +658,14 @@ def smooth_move_mouse(
     should_abort: Optional[Callable[[], bool]] = None,
     max_duration_ms: int = 155,
 ) -> ActionResult:
-    """快速平滑缓动移动光标（无瞬移感，且全步携带 SKYDIVE_EXTRA_MAGIC 魔数，人类一碰真实鼠标立刻让权中止）。"""
+    """快速平滑缓动移动物理光标（供 hover / 需真实指针一路划过的场景使用，全步带魔数标记）。"""
+    global _AI_VIRTUAL_POS
     enable_per_monitor_dpi_v2()
     sx, sy = get_cursor_pos()
     dist = math.hypot(x - sx, y - sy)
     if dist <= 12.0:
         res = move_mouse(x, y)
+        _AI_VIRTUAL_POS = (int(x), int(y))
         if on_cursor_frame:
             try:
                 on_cursor_frame(x, y)
@@ -637,6 +695,7 @@ def smooth_move_mouse(
         last_res = move_mouse(cx, cy)
         if not last_res.ok:
             return last_res
+        _AI_VIRTUAL_POS = (cx, cy)
         if on_cursor_frame:
             try:
                 on_cursor_frame(cx, cy)
@@ -656,15 +715,16 @@ def click(
     allowed_visible_hwnds: Optional[AbstractSet[int]] = None,
     ensure_foreground: bool = True,
     smooth_move: bool = True,
+    keep_user_cursor: bool = True,
     on_cursor_frame: Optional[Callable[[int, int], None]] = None,
     on_cursor_action: Optional[Callable[[str, int, int], None]] = None,
     should_abort: Optional[Callable[[], bool]] = None,
 ) -> ActionResult:
-    """带精准遮挡校验、UIPI 预判、平滑 AI 光标移动与前台激活校验的点击。
+    """带精准遮挡校验、UIPI 预判、Skydive 解耦虚拟光标滑行 + 20ms 瞬点归位的点击。
 
-    重要细节：点击右键级联子菜单时自动采用直达移动，避免中途划过其他父菜单项误关子菜单；
-    常规界面全部采用 80~155ms 快速平滑缓动移动，绝不突兀瞬移。
+    v3.6.1：滑行全程仅移动 HUD 发光 AI 光标（你的真实鼠标纹丝不动），点击瞬间借用真实指针 20ms 后自动归位原坐标！
     """
+    global _AI_VIRTUAL_POS
     enable_per_monitor_dpi_v2()
     root_at_point = get_root_window_at(x, y)
     cls_at_point = _get_window_class_name(root_at_point)
@@ -708,22 +768,18 @@ def click(
     ):
         activate_window(root_at_point, wait_ms=45)
 
-    if smooth_move and not is_popup_menu:
-        mv = smooth_move_mouse(x, y, on_cursor_frame=on_cursor_frame, should_abort=should_abort)
+    # 1. 滑行阶段：仅移动 AI 虚拟光标（无论普通窗还是弹窗菜单），用户真实鼠标全程原地不动！
+    if smooth_move:
+        gl = animate_ai_cursor_only(x, y, on_cursor_frame=on_cursor_frame, should_abort=should_abort)
+        if not gl.ok:
+            return gl
     else:
-        mv = move_mouse(x, y)
+        _AI_VIRTUAL_POS = (int(x), int(y))
         if on_cursor_frame:
             try:
                 on_cursor_frame(x, y)
             except Exception:
                 pass
-    if not mv.ok:
-        return mv
-    # Win11 WinUI3 XAML 弹出菜单（MenuFlyout）需要 ~65ms 悬停唤醒 PointerEntered 与 ~50ms 按下保持，
-    # 否则仅 15ms/18ms 极易被吞掉导致“红心点中却只关菜单”！
-    hover_dwell = 0.065 if is_popup_menu else 0.015
-    hold_sec = 0.050 if is_popup_menu else 0.018
-    time.sleep(hover_dwell)
 
     if on_cursor_action:
         act_kind = "right_click" if button == "right" else ("double_click" if clicks >= 2 else "click")
@@ -739,26 +795,77 @@ def click(
     else:
         down_flag, up_flag = MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP
 
-    for idx in range(max(1, clicks)):
-        down = INPUT(
-            type=INPUT_MOUSE,
-            union=_INPUT_UNION(mi=MOUSEINPUT(0, 0, 0, down_flag, 0, SKYDIVE_EXTRA_MAGIC)),
-        )
-        up = INPUT(
-            type=INPUT_MOUSE,
-            union=_INPUT_UNION(mi=MOUSEINPUT(0, 0, 0, up_flag, 0, SKYDIVE_EXTRA_MAGIC)),
-        )
-        if _send_inputs([down]) != 1:
-            release_all_modifiers()
-            return ActionResult(False, "DEFINITE_FAIL", "SendInput(down) failed")
-        time.sleep(hold_sec)
-        if _send_inputs([up]) != 1:
-            release_all_modifiers()
-            return ActionResult(False, "DEFINITE_FAIL", "SendInput(up) failed")
-        if idx < clicks - 1:
-            time.sleep(0.04)
+    # 2. v3.9.1 亚帧原子瞬点归位：单次点击真实指针借用压缩至 ~4ms（< 1/4 个 60Hz 帧，人眼几乎 0 感知），
+    #    且无论普通窗口还是弹窗/菜单，点击完毕一律 100% 瞬时归位用户原始坐标，彻底根治“自己的鼠标被带着跑”！
+    user_orig_x, user_orig_y = get_cursor_pos()
+    tx_n, ty_n = physical_to_normalized_virtual(x, y)
+    ox_n, oy_n = physical_to_normalized_virtual(user_orig_x, user_orig_y)
 
-    return ActionResult(True, "DISPATCHED", actual_pos=get_cursor_pos())
+    def _mk_abs_move(nx: int, ny: int) -> INPUT:
+        return INPUT(
+            type=INPUT_MOUSE,
+            union=_INPUT_UNION(
+                mi=MOUSEINPUT(
+                    dx=nx,
+                    dy=ny,
+                    mouseData=0,
+                    dwFlags=MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    time=0,
+                    dwExtraInfo=SKYDIVE_EXTRA_MAGIC,
+                )
+            ),
+        )
+
+    hold_sec = 0.012 if is_popup_menu else 0.004
+    total_clicks = max(1, clicks)
+    restored = False
+    try:
+        for idx in range(total_clicks):
+            down = INPUT(
+                type=INPUT_MOUSE,
+                union=_INPUT_UNION(mi=MOUSEINPUT(0, 0, 0, down_flag, 0, SKYDIVE_EXTRA_MAGIC)),
+            )
+            up = INPUT(
+                type=INPUT_MOUSE,
+                union=_INPUT_UNION(mi=MOUSEINPUT(0, 0, 0, up_flag, 0, SKYDIVE_EXTRA_MAGIC)),
+            )
+            if idx == 0:
+                if is_popup_menu:
+                    # 菜单项需先轻触悬停 14ms 激活高亮再按下
+                    if _send_inputs([_mk_abs_move(tx_n, ty_n)]) != 1:
+                        return ActionResult(False, "DEFINITE_FAIL", "SendInput(move) failed")
+                    time.sleep(0.014)
+                    if _send_inputs([down]) != 1:
+                        release_all_modifiers()
+                        return ActionResult(False, "DEFINITE_FAIL", "SendInput(down) failed")
+                else:
+                    if _send_inputs([_mk_abs_move(tx_n, ty_n), down]) != 2:
+                        release_all_modifiers()
+                        return ActionResult(False, "DEFINITE_FAIL", "SendInput(move+down) failed")
+            else:
+                if _send_inputs([down]) != 1:
+                    release_all_modifiers()
+                    return ActionResult(False, "DEFINITE_FAIL", "SendInput(down) failed")
+
+            time.sleep(hold_sec)
+
+            is_last = idx == total_clicks - 1
+            if is_last and keep_user_cursor and not (should_abort and should_abort()):
+                if _send_inputs([up, _mk_abs_move(ox_n, oy_n)]) != 2:
+                    release_all_modifiers()
+                    return ActionResult(False, "DEFINITE_FAIL", "SendInput(up+restore) failed")
+                restored = True
+            else:
+                if _send_inputs([up]) != 1:
+                    release_all_modifiers()
+                    return ActionResult(False, "DEFINITE_FAIL", "SendInput(up) failed")
+            if not is_last:
+                time.sleep(0.010)
+    finally:
+        if keep_user_cursor and not restored and not (should_abort and should_abort()):
+            _send_inputs([_mk_abs_move(ox_n, oy_n)])
+
+    return ActionResult(True, "DISPATCHED", actual_pos=(int(x), int(y)))
 
 
 def drag(
@@ -768,14 +875,20 @@ def drag(
     y2: int,
     steps: int = 18,
     step_delay_ms: int = 10,
+    keep_user_cursor: bool = True,
     on_cursor_frame: Optional[Callable[[int, int], None]] = None,
     should_abort: Optional[Callable[[], bool]] = None,
 ) -> ActionResult:
-    """平滑缓动插值拖拽（含起手平滑到位与 AI 光标实时追踪，防半路脱手）。"""
-    mv = smooth_move_mouse(x1, y1, on_cursor_frame=on_cursor_frame, should_abort=should_abort)
+    """平滑缓动插值拖拽（起手 AI 光标解耦滑行，拖拽完毕自动归位用户真实鼠标）。"""
+    global _AI_VIRTUAL_POS
+    gl = animate_ai_cursor_only(x1, y1, on_cursor_frame=on_cursor_frame, should_abort=should_abort)
+    if not gl.ok:
+        return gl
+    user_orig_x, user_orig_y = get_cursor_pos()
+    mv = move_mouse(x1, y1)
     if not mv.ok:
         return mv
-    time.sleep(0.04)
+    time.sleep(0.03)
 
     down = INPUT(
         type=INPUT_MOUSE,
@@ -783,6 +896,8 @@ def drag(
     )
     if _send_inputs([down]) != 1:
         release_all_modifiers()
+        if keep_user_cursor:
+            move_mouse(user_orig_x, user_orig_y)
         return ActionResult(False, "DEFINITE_FAIL", "drag down failed")
 
     try:
@@ -795,6 +910,7 @@ def drag(
             cx = round(x1 + (x2 - x1) * ease)
             cy = round(y1 + (y2 - y1) * ease)
             move_mouse(cx, cy)
+            _AI_VIRTUAL_POS = (cx, cy)
             if on_cursor_frame:
                 try:
                     on_cursor_frame(cx, cy)
@@ -808,44 +924,218 @@ def drag(
             union=_INPUT_UNION(mi=MOUSEINPUT(0, 0, 0, MOUSEEVENTF_LEFTUP, 0, SKYDIVE_EXTRA_MAGIC)),
         )
         _send_inputs([up])
-    return ActionResult(True, "DISPATCHED", actual_pos=get_cursor_pos())
+        if keep_user_cursor and not (should_abort and should_abort()):
+            time.sleep(0.015)
+            move_mouse(user_orig_x, user_orig_y)
+    return ActionResult(True, "DISPATCHED", actual_pos=(int(x2), int(y2)))
+
+
+def _catmull_rom_resample(
+    pts: Sequence[Tuple[int, int]],
+    *,
+    px_per_step: float = 7.0,
+) -> list[Tuple[int, int]]:
+    """将稀疏控制点做 Catmull-Rom 样条平滑插值，把 3~10 个点变成丝滑自然的手绘曲线笔画。"""
+    clean: list[Tuple[int, int]] = []
+    for x, y in pts:
+        ix, iy = int(round(x)), int(round(y))
+        if not clean or math.hypot(ix - clean[-1][0], iy - clean[-1][1]) >= 1.5:
+            clean.append((ix, iy))
+    if len(clean) <= 1:
+        return clean
+    if len(clean) == 2:
+        (x0, y0), (x1, y1) = clean
+        dist = math.hypot(x1 - x0, y1 - y0)
+        n = max(3, min(48, int(round(dist / max(3.0, px_per_step)))))
+        return [(round(x0 + (x1 - x0) * (i / n)), round(y0 + (y1 - y0) * (i / n))) for i in range(n + 1)]
+
+    # 端点镜像延拓保证首尾切线自然流畅
+    ext = [clean[0]] + clean + [clean[-1]]
+    out: list[Tuple[int, int]] = [clean[0]]
+    for i in range(1, len(ext) - 2):
+        p0, p1, p2, p3 = ext[i - 1], ext[i], ext[i + 1], ext[i + 2]
+        seg_dist = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+        steps = max(3, min(32, int(round(seg_dist / max(3.0, px_per_step)))))
+        for s in range(1, steps + 1):
+            t = s / float(steps)
+            t2 = t * t
+            t3 = t2 * t
+            cx = 0.5 * (
+                (2.0 * p1[0])
+                + (-p0[0] + p2[0]) * t
+                + (2.0 * p0[0] - 5.0 * p1[0] + 4.0 * p2[0] - p3[0]) * t2
+                + (-p0[0] + 3.0 * p1[0] - 3.0 * p2[0] + p3[0]) * t3
+            )
+            cy = 0.5 * (
+                (2.0 * p1[1])
+                + (-p0[1] + p2[1]) * t
+                + (2.0 * p0[1] - 5.0 * p1[1] + 4.0 * p2[1] - p3[1]) * t2
+                + (-p0[1] + 3.0 * p1[1] - 3.0 * p2[1] + p3[1]) * t3
+            )
+            pt = (int(round(cx)), int(round(cy)))
+            if pt != out[-1]:
+                out.append(pt)
+    if out[-1] != clean[-1]:
+        out.append(clean[-1])
+    return out
+
+
+def draw_strokes(
+    strokes: Sequence[Sequence[Tuple[int, int]]],
+    *,
+    step_delay_ms: float = 3.5,
+    inter_stroke_ms: float = 28.0,
+    keep_user_cursor: bool = True,
+    on_cursor_frame: Optional[Callable[[int, int], None]] = None,
+    should_abort: Optional[Callable[[], bool]] = None,
+) -> ActionResult:
+    """v3.7 Skydive 同款纯前台多笔画样条手绘原语：
+    单次调用连续流畅画出整组自然曲线笔画（Catmull-Rom 样条插值 + 单点点睛支持），
+    全程通过真实鼠标物理作画、实时更新发光 AI 光标、每步响应 6px/喊停秒断，画完自动归位用户鼠标！
+    """
+    global _AI_VIRTUAL_POS
+    valid_strokes = [list(st) for st in (strokes or ()) if st]
+    if not valid_strokes:
+        return ActionResult(False, "DEFINITE_FAIL", "empty strokes")
+
+    enable_per_monitor_dpi_v2()
+    first_x, first_y = int(valid_strokes[0][0][0]), int(valid_strokes[0][0][1])
+    gl = animate_ai_cursor_only(first_x, first_y, on_cursor_frame=on_cursor_frame, should_abort=should_abort, max_duration_ms=110)
+    if not gl.ok:
+        return gl
+
+    user_orig_x, user_orig_y = get_cursor_pos()
+    drawn_count = 0
+    last_pt = (first_x, first_y)
+    mouse_down_now = False
+
+    try:
+        for s_idx, raw_pts in enumerate(valid_strokes):
+            if should_abort and should_abort():
+                return ActionResult(False, "ABORTED_YIELD", f"aborted after {drawn_count} strokes", last_pt)
+            pts = _catmull_rom_resample(raw_pts, px_per_step=7.0)
+            if not pts:
+                continue
+
+            sx, sy = pts[0]
+            mv = move_mouse(sx, sy)
+            if not mv.ok:
+                return mv
+            _AI_VIRTUAL_POS = (sx, sy)
+            if on_cursor_frame:
+                try:
+                    on_cursor_frame(sx, sy)
+                except Exception:
+                    pass
+            time.sleep(0.014)
+
+            down = INPUT(
+                type=INPUT_MOUSE,
+                union=_INPUT_UNION(mi=MOUSEINPUT(0, 0, 0, MOUSEEVENTF_LEFTDOWN, 0, SKYDIVE_EXTRA_MAGIC)),
+            )
+            if _send_inputs([down]) != 1:
+                release_all_modifiers()
+                return ActionResult(False, "DEFINITE_FAIL", "draw_strokes down failed")
+            mouse_down_now = True
+
+            if len(pts) == 1:
+                # 单点点睛（虾眼、车灯、高光点）微晃 1px 确保画图软件落墨清晰
+                time.sleep(0.025)
+                move_mouse(sx + 1, sy)
+                time.sleep(0.012)
+                last_pt = (sx, sy)
+            else:
+                time.sleep(0.012)
+                for p_i, (cx, cy) in enumerate(pts[1:], start=1):
+                    if should_abort and should_abort():
+                        break
+                    move_mouse(cx, cy)
+                    _AI_VIRTUAL_POS = (cx, cy)
+                    last_pt = (cx, cy)
+                    if on_cursor_frame and (p_i % 3 == 0 or p_i == len(pts) - 1):
+                        try:
+                            on_cursor_frame(cx, cy)
+                        except Exception:
+                            pass
+                    if step_delay_ms > 0:
+                        time.sleep(step_delay_ms / 1000.0)
+                time.sleep(0.016)
+
+            up = INPUT(
+                type=INPUT_MOUSE,
+                union=_INPUT_UNION(mi=MOUSEINPUT(0, 0, 0, MOUSEEVENTF_LEFTUP, 0, SKYDIVE_EXTRA_MAGIC)),
+            )
+            _send_inputs([up])
+            mouse_down_now = False
+            drawn_count += 1
+
+            if s_idx < len(valid_strokes) - 1 and inter_stroke_ms > 0:
+                time.sleep(inter_stroke_ms / 1000.0)
+    finally:
+        if mouse_down_now:
+            up = INPUT(
+                type=INPUT_MOUSE,
+                union=_INPUT_UNION(mi=MOUSEINPUT(0, 0, 0, MOUSEEVENTF_LEFTUP, 0, SKYDIVE_EXTRA_MAGIC)),
+            )
+            _send_inputs([up])
+        if keep_user_cursor and not (should_abort and should_abort()):
+            time.sleep(0.015)
+            move_mouse(user_orig_x, user_orig_y)
+
+    return ActionResult(True, "DISPATCHED", f"drawn_{drawn_count}_strokes", actual_pos=last_pt)
 
 
 def scroll(
     x: int,
     y: int,
     delta: int,
+    keep_user_cursor: bool = True,
     on_cursor_frame: Optional[Callable[[int, int], None]] = None,
     should_abort: Optional[Callable[[], bool]] = None,
 ) -> ActionResult:
-    """在目标坐标处平滑移入并发送鼠标滚轮事件（正数向上，负数向下，120 为一格；大距离自动拆成平滑多格防丢帧）。"""
-    mv = smooth_move_mouse(x, y, on_cursor_frame=on_cursor_frame, should_abort=should_abort)
-    if not mv.ok:
-        return mv
-    time.sleep(0.02)
+    """AI 虚拟光标平滑到位并单次原子滚轮滚动（<0.5ms 借用并归位用户真实鼠标，零可见跳动）。"""
+    gl = animate_ai_cursor_only(x, y, on_cursor_frame=on_cursor_frame, should_abort=should_abort)
+    if not gl.ok:
+        return gl
     raw = int(delta)
     if raw == 0:
-        return ActionResult(True, "DISPATCHED", actual_pos=get_cursor_pos())
+        return ActionResult(True, "DISPATCHED", actual_pos=(int(x), int(y)))
+    user_orig_x, user_orig_y = get_cursor_pos()
+    tx_n, ty_n = physical_to_normalized_virtual(x, y)
+    ox_n, oy_n = physical_to_normalized_virtual(user_orig_x, user_orig_y)
     # 兼容模型传小格数（如 -5 / +3）自动折算为 Win32 WHEEL_DELTA (120) 单位
     if abs(raw) <= 20:
         raw *= 120
     sign = 1 if raw > 0 else -1
     remaining = abs(raw)
     chunk_size = 240
+    mv_to = INPUT(
+        type=INPUT_MOUSE,
+        union=_INPUT_UNION(
+            mi=MOUSEINPUT(tx_n, ty_n, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, 0, SKYDIVE_EXTRA_MAGIC)
+        ),
+    )
+    mv_back = INPUT(
+        type=INPUT_MOUSE,
+        union=_INPUT_UNION(
+            mi=MOUSEINPUT(ox_n, oy_n, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, 0, SKYDIVE_EXTRA_MAGIC)
+        ),
+    )
     while remaining > 0:
         step = min(chunk_size, remaining) * sign
-        inp = INPUT(
+        wheel_inp = INPUT(
             type=INPUT_MOUSE,
             union=_INPUT_UNION(
                 mi=MOUSEINPUT(0, 0, ctypes.c_uint32(step).value, MOUSEEVENTF_WHEEL, 0, SKYDIVE_EXTRA_MAGIC)
             ),
         )
-        if _send_inputs([inp]) != 1:
+        batch = [mv_to, wheel_inp, mv_back] if (keep_user_cursor and not (should_abort and should_abort())) else [mv_to, wheel_inp]
+        if _send_inputs(batch) != len(batch):
             return ActionResult(False, "DEFINITE_FAIL", "scroll failed")
         remaining -= abs(step)
         if remaining > 0:
-            time.sleep(0.03)
-    return ActionResult(True, "DISPATCHED", actual_pos=get_cursor_pos())
+            time.sleep(0.025)
+    return ActionResult(True, "DISPATCHED", actual_pos=(int(x), int(y)))
 
 
 def hover(
@@ -855,8 +1145,11 @@ def hover(
     on_cursor_frame: Optional[Callable[[int, int], None]] = None,
     should_abort: Optional[Callable[[], bool]] = None,
 ) -> Tuple[ActionResult, int]:
-    """平滑悬停并读取光标句柄，作为辅助命中线索。"""
-    mv = smooth_move_mouse(x, y, on_cursor_frame=on_cursor_frame, should_abort=should_abort)
+    """AI 光标滑行后把真实指针放到悬停目标（保持右键级联子菜单展开），并读取光标句柄。"""
+    gl = animate_ai_cursor_only(x, y, on_cursor_frame=on_cursor_frame, should_abort=should_abort)
+    if not gl.ok:
+        return gl, 0
+    mv = move_mouse(x, y)
     if not mv.ok:
         return mv, 0
     time.sleep(wait_ms / 1000.0)
@@ -902,7 +1195,7 @@ def _resolve_vk(key: str) -> int:
 
 
 def hotkey(keys: Iterable[str]) -> ActionResult:
-    """严格成对按放组合键（含 KEYEVENTF_EXTENDEDKEY 导航扩展键支持，未知键优雅返回错误绝不崩溃，finally 保证绝不卡修饰键）。"""
+    """严格成对按放组合键（含 KEYEVENTF_EXTENDEDKEY 导航扩展键支持，拦截多主键误同时按如 Alt+N+P+D，finally 绝不卡修饰键）。"""
     tokens = _expand_hotkey_tokens(keys)
     if not tokens:
         return ActionResult(False, "DEFINITE_FAIL", "empty hotkey")
@@ -910,6 +1203,14 @@ def hotkey(keys: Iterable[str]) -> ActionResult:
         vks = [_resolve_vk(k) for k in tokens]
     except ValueError as e:
         return ActionResult(False, "DEFINITE_FAIL", f"INVALID_KEY: {e}")
+    # 拦截 Office 顺序按键误写为同时按（如 ["alt","n","p","d"] 含 3 个非修饰键 -> Windows 完全不认！）
+    non_mods = [t for t, vk in zip(tokens, vks) if vk not in _MODIFIER_VKS]
+    if len(non_mods) >= 2:
+        return ActionResult(
+            False,
+            "DEFINITE_FAIL",
+            f"INVALID_HOTKEY_CHORD: 不能把多个非修饰主键同时按死（{'+'.join(tokens)}），请改点按钮或改用单步标准组合键",
+        )
     pressed: list[int] = []
     try:
         for vk in vks:

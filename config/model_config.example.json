@@ -1,0 +1,20 @@
+{
+  "provider": "gemini",
+  "base_url": "https://generativelanguage.googleapis.com/v1beta",
+  "model": "gemini-3.6-flash",
+  "api_key": "",
+  "proxy_url": "",
+  "max_image_edge": 1152,
+  "max_tokens": 768,
+  "timeout_sec": 16.0,
+  "low_thinking": true,
+  "enable_sensitive_guard": true,
+  "enable_high_risk_confirm": false,
+  "ui_language": "auto",
+  "voice_language": "zh",
+  "voice_speaker_enabled": true,
+  "voice_engine": "vad_gemini",
+  "voice_tts_voice": "zh-CN-XiaoxiaoNeural",
+  "voice_tts_rate": "+6%",
+  "onboarding_completed": false
+}

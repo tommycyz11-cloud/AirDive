@@ -11,15 +11,56 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
+import re
 import threading
 import time
-from typing import Callable, Optional
+from typing import Callable, Optional, Tuple
 
 TTS_VOICE_PRESETS = {
-    "zh-CN-XiaoxiaoNeural": "晓晓（自然亲切女声 · 推荐）",
-    "zh-CN-XiaoyiNeural": "晓伊（活泼柔和女声）",
-    "zh-CN-YunxiNeural": "云希（清朗自然男声）",
-    "zh-CN-YunjianNeural": "云健（沉稳播音男声）",
+    "zh-CN-XiaoxiaoNeural": "晓晓 · 自然亲切女声（普通话 · 推荐）",
+    "zh-CN-XiaoyiNeural": "晓伊 · 活泼柔和女声（普通话）",
+    "zh-CN-YunxiNeural": "云希 · 清朗自然男声（普通话）",
+    "zh-CN-YunjianNeural": "云健 · 沉稳播音男声（普通话）",
+    "zh-CN-YunyangNeural": "云扬 · 专业新闻男声（普通话）",
+    "zh-CN-liaoning-XiaobeiNeural": "晓北 · 亲和东北女声（普通话）",
+    "zh-TW-HsiaoChenNeural": "晓臻 · 温柔台湾女声（国语）",
+    "zh-HK-HiuMaanNeural": "晓曼 · 自然粤语女声（粤语）",
+    "en-US-AriaNeural": "Aria · Natural Female (English US)",
+    "en-US-JennyNeural": "Jenny · Warm Female (English US)",
+    "en-US-GuyNeural": "Guy · Clear Male (English US)",
+    "ja-JP-NanamiNeural": "Nanami · 自然女声（日本語）",
+}
+
+TTS_VOICE_PRESETS_EN = {
+    "zh-CN-XiaoxiaoNeural": "Xiaoxiao · Natural Female (Mandarin · Recommended)",
+    "zh-CN-XiaoyiNeural": "Xiaoyi · Gentle Female (Mandarin)",
+    "zh-CN-YunxiNeural": "Yunxi · Clear Male (Mandarin)",
+    "zh-CN-YunjianNeural": "Yunjian · Deep Male (Mandarin)",
+    "zh-CN-YunyangNeural": "Yunyang · News Anchor Male (Mandarin)",
+    "zh-CN-liaoning-XiaobeiNeural": "Xiaobei · Friendly Female (Northeastern CN)",
+    "zh-TW-HsiaoChenNeural": "HsiaoChen · Soft Female (Taiwanese Mandarin)",
+    "zh-HK-HiuMaanNeural": "HiuMaan · Natural Female (Cantonese)",
+    "en-US-AriaNeural": "Aria · Natural Female (English US)",
+    "en-US-JennyNeural": "Jenny · Warm Female (English US)",
+    "en-US-GuyNeural": "Guy · Clear Male (English US)",
+    "ja-JP-NanamiNeural": "Nanami · Natural Female (Japanese)",
+}
+
+TTS_RATE_PRESETS = {
+    "-12%": "稍慢 (-12%)",
+    "+0%": "标准 (1.0×)",
+    "+6%": "自然偏快 (+6% · 推荐)",
+    "+15%": "较快 (+15%)",
+    "+25%": "极速 (+25%)",
+}
+
+TTS_RATE_PRESETS_EN = {
+    "-12%": "Slower (-12%)",
+    "+0%": "Normal (1.0x)",
+    "+6%": "Natural Crisp (+6% · Recommended)",
+    "+15%": "Faster (+15%)",
+    "+25%": "Fastest (+25%)",
 }
 
 
@@ -46,10 +87,15 @@ class NaturalTTSEngine:
         self._speaking: bool = False
         self._last_spoke_at: float = 0.0
         self._last_spoken_text: str = ""
-        self._echo_tail_sec: float = 0.60
+        self._echo_tail_sec: float = 0.42
         self._worker: Optional[threading.Thread] = None
         self._live_stream = None
         self._live_lock = threading.Lock()
+        # 常用短语 24kHz PCM 内存缓存（按 voice+rate+text 三元组缓存，切语速/音色绝不串音）
+        self._pcm_cache: "OrderedDict[Tuple[str, str, str], bytes]" = OrderedDict()
+        self._pcm_cache_lock = threading.Lock()
+        self._preview_seq: int = 0
+        self._preview_active: bool = False
 
     @property
     def is_muted(self) -> bool:
@@ -84,11 +130,86 @@ class NaturalTTSEngine:
             return 1e9
         return max(0.0, (time.monotonic() - self._last_spoke_at) * 1000.0)
 
-    def update_config(self, voice: Optional[str] = None, proxy_url: Optional[str] = None) -> None:
-        if voice:
+    def update_config(
+        self,
+        voice: Optional[str] = None,
+        rate: Optional[str] = None,
+        proxy_url: Optional[str] = None,
+    ) -> None:
+        if voice and voice != self.voice:
             self.voice = voice
+        if rate and rate != self.rate:
+            self.rate = rate
+            with self._pcm_cache_lock:
+                self._pcm_cache.clear()
         if proxy_url is not None:
             self.proxy_url = proxy_url
+
+    @staticmethod
+    def sample_text_for_voice(voice: str) -> str:
+        v = (voice or "").lower()
+        if v.startswith("en-"):
+            return "Hello, I am Skydive, your desktop assistant."
+        if v.startswith("ja-"):
+            return "こんにちは、デスクトップアシスタントです。"
+        if v.startswith("zh-hk"):
+            return "你好，我係你嘅桌面語音助手。"
+        return "你好，我是你的桌面语音助手。"
+
+    @property
+    def is_previewing(self) -> bool:
+        return self._preview_active
+
+    def preview_voice_async(
+        self,
+        voice: str,
+        rate: str = "+6%",
+        on_status: Optional[Callable[[str, str], None]] = None,
+    ) -> None:
+        """线程安全试听指定音色与语速（零共享状态竞态，绝不篡改主静音/主音色，全程上报 loading/playing/done/error）。"""
+        target_voice = (voice or self.voice or "zh-CN-XiaoxiaoNeural").strip()
+        target_rate = (rate or self.rate or "+6%").strip()
+        sample = self.sample_text_for_voice(target_voice)
+
+        self._preview_seq += 1
+        my_seq = self._preview_seq
+        self._preview_active = True
+        self._stop_evt.set()
+
+        def _notify(st: str, msg: str = "") -> None:
+            if on_status is not None and my_seq == self._preview_seq:
+                try:
+                    on_status(st, msg)
+                except Exception:
+                    pass
+
+        prev = self._worker
+        if prev is not None and prev.is_alive() and prev is not threading.current_thread():
+            prev.join(timeout=0.35)
+        self._stop_evt.clear()
+
+        def _run() -> None:
+            try:
+                _notify("loading", "正在合成试听语音…")
+                self._speak_worker(
+                    sample,
+                    voice_override=target_voice,
+                    rate_override=target_rate,
+                    ignore_mute=True,
+                    on_status=_notify,
+                )
+            finally:
+                if my_seq == self._preview_seq:
+                    self._preview_active = False
+                    _notify("done", "")
+
+        self._worker = threading.Thread(target=_run, daemon=True, name="tts_preview")
+        self._worker.start()
+
+    def stop_preview(self) -> None:
+        self._preview_seq += 1
+        self._preview_active = False
+        self.stop()
 
     def set_muted(self, muted: bool) -> None:
         self._muted = bool(muted)
@@ -134,44 +255,195 @@ class NaturalTTSEngine:
         self._worker = threading.Thread(target=self._speak_worker, args=(cleaned,), daemon=True)
         self._worker.start()
 
-    def _speak_worker(self, text: str) -> None:
+    @staticmethod
+    def _split_first_clause(text: str) -> Tuple[str, str]:
+        """长句按首个自然标点切分，首段先合成先发声，降低首字语音反馈延迟。"""
+        s = text.strip()
+        if len(s) <= 22:
+            return s, ""
+        m = re.search(r"[，。！？；,.!?;]", s[8:34])
+        if m:
+            cut = 8 + m.end()
+            head = s[:cut].strip()
+            tail = s[cut:].strip()
+            if head and len(tail) >= 4:
+                return head, tail
+        return s, ""
+
+    def _get_cached_pcm(self, text: str, *, voice: Optional[str] = None, rate: Optional[str] = None) -> Optional[bytes]:
+        if len(text) > 36:
+            return None
+        key = (voice or self.voice, rate or self.rate, text)
+        with self._pcm_cache_lock:
+            val = self._pcm_cache.get(key)
+            if val is not None:
+                self._pcm_cache.move_to_end(key)
+            return val
+
+    def _put_cached_pcm(
+        self,
+        text: str,
+        pcm_bytes: bytes,
+        *,
+        voice: Optional[str] = None,
+        rate: Optional[str] = None,
+    ) -> None:
+        if len(text) > 36 or not pcm_bytes:
+            return
+        key = (voice or self.voice, rate or self.rate, text)
+        with self._pcm_cache_lock:
+            self._pcm_cache[key] = pcm_bytes
+            self._pcm_cache.move_to_end(key)
+            while len(self._pcm_cache) > 48:
+                self._pcm_cache.popitem(last=False)
+
+    def _speak_worker(
+        self,
+        text: str,
+        *,
+        voice_override: Optional[str] = None,
+        rate_override: Optional[str] = None,
+        ignore_mute: bool = False,
+        on_status: Optional[Callable[[str, str], None]] = None,
+    ) -> None:
+        eff_voice = (voice_override or self.voice or "zh-CN-XiaoxiaoNeural").strip()
+        eff_rate = (rate_override or self.rate or "+6%").strip()
+
+        def _blocked() -> bool:
+            return self._stop_evt.is_set() or (self._muted and not ignore_mute)
+
         with self._speak_lock:
-            if self._stop_evt.is_set() or self._muted:
+            if _blocked():
                 return
             try:
-                mp3_bytes = self._synthesize_edge_tts(text)
-                if self._stop_evt.is_set() or self._muted or not mp3_bytes:
+                cached = self._get_cached_pcm(text, voice=eff_voice, rate=eff_rate)
+                if cached is not None:
+                    if on_status:
+                        on_status("playing", "")
+                    self._play_pcm24k_bytes(cached, ignore_mute=ignore_mute)
                     return
-                self._play_mp3_bytes(mp3_bytes)
-            except Exception:
-                if not self._stop_evt.is_set() and not self._muted:
-                    self._fallback_sapi_speak(text)
+
+                head, tail = self._split_first_clause(text)
+                if tail:
+                    tail_box: list[Optional[bytes]] = [None]
+                    tail_evt = threading.Event()
+
+                    def _bg_tail() -> None:
+                        try:
+                            if not _blocked():
+                                tail_box[0] = self._synthesize_edge_tts_with_retry(
+                                    tail, voice=eff_voice, rate=eff_rate, ignore_mute=ignore_mute, timeout_sec=7.5
+                                )
+                        except Exception:
+                            tail_box[0] = None
+                        finally:
+                            tail_evt.set()
+
+                    threading.Thread(target=_bg_tail, daemon=True).start()
+                    mp3_head = self._synthesize_edge_tts_with_retry(
+                        head, voice=eff_voice, rate=eff_rate, ignore_mute=ignore_mute, timeout_sec=6.5
+                    )
+                    if _blocked() or not mp3_head:
+                        return
+                    if on_status:
+                        on_status("playing", "")
+                    self._play_mp3_bytes(mp3_head, cache_text=head, voice=eff_voice, rate=eff_rate, ignore_mute=ignore_mute)
+                    if not _blocked():
+                        tail_evt.wait(timeout=7.0)
+                        if tail_box[0] and not _blocked():
+                            self._play_mp3_bytes(tail_box[0], voice=eff_voice, rate=eff_rate, ignore_mute=ignore_mute)
+                    return
+
+                mp3_bytes = self._synthesize_edge_tts_with_retry(
+                    text, voice=eff_voice, rate=eff_rate, ignore_mute=ignore_mute, timeout_sec=7.0
+                )
+                if _blocked() or not mp3_bytes:
+                    return
+                if on_status:
+                    on_status("playing", "")
+                self._play_mp3_bytes(mp3_bytes, cache_text=text, voice=eff_voice, rate=eff_rate, ignore_mute=ignore_mute)
+            except Exception as exc:
+                if on_status:
+                    on_status("fallback", f"在线神经语音暂不可达（{str(exc)[:60]}），已切本机语音试听")
+                if not _blocked():
+                    self._fallback_sapi_speak(text, ignore_mute=ignore_mute)
             finally:
                 self._set_speaking(False)
 
-    def _synthesize_edge_tts(self, text: str) -> bytes:
+    def _synthesize_edge_tts_with_retry(
+        self,
+        text: str,
+        *,
+        voice: Optional[str] = None,
+        rate: Optional[str] = None,
+        ignore_mute: bool = False,
+        timeout_sec: float = 7.0,
+    ) -> bytes:
+        """带 1 次瞬断重试的神经语音合成（杜绝 3s 抖动误跌入机械 SAPI）。"""
+        last_err: Optional[Exception] = None
+        for attempt in range(2):
+            if self._stop_evt.is_set() or (self._muted and not ignore_mute):
+                return b""
+            try:
+                data = self._synthesize_edge_tts(
+                    text,
+                    voice=voice,
+                    rate=rate,
+                    ignore_mute=ignore_mute,
+                    timeout_sec=timeout_sec if attempt == 0 else timeout_sec + 2.0,
+                )
+                if data:
+                    return data
+            except Exception as e:
+                last_err = e
+                if attempt == 0 and not self._stop_evt.is_set() and (ignore_mute or not self._muted):
+                    time.sleep(0.18)
+        if last_err is not None:
+            raise last_err
+        return b""
+
+    def _synthesize_edge_tts(
+        self,
+        text: str,
+        *,
+        voice: Optional[str] = None,
+        rate: Optional[str] = None,
+        ignore_mute: bool = False,
+        timeout_sec: float = 7.0,
+    ) -> bytes:
         import edge_tts  # type: ignore
 
+        eff_voice = (voice or self.voice or "zh-CN-XiaoxiaoNeural").strip()
+        eff_rate = (rate or self.rate or "+6%").strip()
+
         async def _gen() -> bytes:
-            kwargs = {"text": text, "voice": self.voice, "rate": self.rate}
-            # edge-tts 底层为 aiohttp，仅传 http:// 代理（Netch TUN 直连即可）
+            kwargs = {"text": text, "voice": eff_voice, "rate": eff_rate}
             if self.proxy_url.strip().lower().startswith(("http://", "https://")):
                 kwargs["proxy"] = self.proxy_url.strip()
             comm = edge_tts.Communicate(**kwargs)
             chunks: list[bytes] = []
             async for chunk in comm.stream():
-                if self._stop_evt.is_set() or self._muted:
+                if self._stop_evt.is_set() or (self._muted and not ignore_mute):
                     return b""
                 if chunk.get("type") == "audio":
                     chunks.append(chunk["data"])
             return b"".join(chunks)
 
-        return asyncio.run(_gen())
+        async def _run_bounded() -> bytes:
+            return await asyncio.wait_for(_gen(), timeout=max(4.0, float(timeout_sec)))
 
-    def _play_mp3_bytes(self, mp3_bytes: bytes) -> None:
+        return asyncio.run(_run_bounded())
+
+    def _play_mp3_bytes(
+        self,
+        mp3_bytes: bytes,
+        *,
+        cache_text: str = "",
+        voice: Optional[str] = None,
+        rate: Optional[str] = None,
+        ignore_mute: bool = False,
+    ) -> None:
         import miniaudio  # type: ignore
-        import numpy as np  # type: ignore
-        import sounddevice as sd  # type: ignore
 
         decoded = miniaudio.decode(
             mp3_bytes,
@@ -179,27 +451,38 @@ class NaturalTTSEngine:
             nchannels=1,
             sample_rate=24000,
         )
-        pcm = np.frombuffer(decoded.samples, dtype=np.int16)
+        raw_pcm = bytes(decoded.samples)
+        if not raw_pcm:
+            return
+        if cache_text:
+            self._put_cached_pcm(cache_text, raw_pcm, voice=voice, rate=rate)
+        self._play_pcm24k_bytes(raw_pcm, ignore_mute=ignore_mute)
+
+    def _play_pcm24k_bytes(self, raw_pcm: bytes, *, ignore_mute: bool = False) -> None:
+        import numpy as np  # type: ignore
+        import sounddevice as sd  # type: ignore
+
+        pcm = np.frombuffer(raw_pcm, dtype=np.int16)
         if pcm.size == 0:
             return
 
         self._set_speaking(True)
-        chunk_samples = 960  # 40ms @ 24kHz
+        chunk_samples = 720  # 30ms @ 24kHz（更细腻实时驱动墨雾球随声音响度变大变小）
         with sd.OutputStream(samplerate=24000, channels=1, dtype="int16") as stream:
             for pos in range(0, pcm.size, chunk_samples):
-                if self._stop_evt.is_set() or self._muted:
+                if self._stop_evt.is_set() or (self._muted and not ignore_mute):
                     break
                 seg = pcm[pos : pos + chunk_samples]
                 if self.on_level and seg.size > 0:
                     rms = float(np.sqrt(np.mean(seg.astype(np.float32) ** 2))) / 32768.0
-                    level = min(1.0, rms * 4.5)
+                    level = min(1.0, (rms * 5.6) ** 0.78) if rms > 0.004 else 0.0
                     try:
                         self.on_level(level)
                     except Exception:
                         pass
                 stream.write(seg.reshape(-1, 1))
 
-    def _fallback_sapi_speak(self, text: str) -> None:
+    def _fallback_sapi_speak(self, text: str, *, ignore_mute: bool = False) -> None:
         try:
             import comtypes  # type: ignore
             import comtypes.client  # type: ignore
@@ -210,7 +493,7 @@ class NaturalTTSEngine:
                 self._set_speaking(True)
                 sp.Speak(text, 1)  # SVSFlagsAsync
                 while not sp.WaitUntilDone(50):
-                    if self._stop_evt.is_set() or self._muted:
+                    if self._stop_evt.is_set() or (self._muted and not ignore_mute):
                         sp.Speak("", 2)  # SVSFPurgeBeforeSpeak
                         break
             finally:
@@ -239,8 +522,9 @@ class NaturalTTSEngine:
             self._set_speaking(True)
             if self.on_level:
                 rms = float(np.sqrt(np.mean(arr.astype(np.float32) ** 2))) / 32768.0
+                level = min(1.0, (rms * 5.6) ** 0.78) if rms > 0.004 else 0.0
                 try:
-                    self.on_level(min(1.0, rms * 4.5))
+                    self.on_level(level)
                 except Exception:
                     pass
             try:
