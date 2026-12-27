@@ -14,15 +14,15 @@
 
 <br/>
 
-<img src="app/assets/airdive_banner.png" alt="AirDive — Voice-First Visual Desktop Agent for Windows" width="840" />
+<img src="app/assets/airdive_demo.webp" alt="AirDive — Live Interactive Preview (Voice Control, Region Spotlight, 8 Vision Providers, Flowchart Logs)" width="840" />
+
+<sub><i>Live preview: Voice-first desktop execution · Right-click 1:1 Screen Region Spotlight · 8 Vision Providers (BYOK) · Visual Flowchart Logs</i></sub>
 
 </div>
 
 ---
 
 **AirDive** is an open-source, pure-foreground Windows GUI desktop agent inspired by OpenAI Skydive. It floats as a minimalist monochrome ink-mist orb right below your webcam, sees your screen through DPI-accurate visual perception + Windows UIA + WinRT OCR, hears you locally in ~20ms on CPU, and operates any desktop application with a decoupled AI cursor and instant human-takeover safety guardrails.
-
-> **Demo Video**: Drag & drop a 30-second MP4 showcase here in the GitHub README editor so visitors see the Ink-Mist Orb, voice interruption, screen region spotlight, and Liquid Glass Control Center autoplay on first load.
 
 ---
 
@@ -51,11 +51,14 @@
 
 ## Quick Start
 
-### Option 1: Portable Windows `.exe` (Recommended for Most Users)
+### Option 1: Windows `.exe` Installer or Portable ZIP (Recommended, No Python Required)
 
-1. Go to [**Releases**](https://github.com/tommycyz11-cloud/AirDive/releases) and download `AirDive-vX.Y.Z-Windows-x64-portable.zip`.
-2. Extract anywhere and double-click **`AirDive.exe`**.
-3. Follow the 3-step onboarding to choose your language and enter an API key for any supported provider.
+Go to [**Releases**](https://github.com/tommycyz11-cloud/AirDive/releases) and pick either:
+
+- **One-Click Installer (Recommended)**: Download **`AirDive-vX.Y.Z-Windows-x64-Setup.exe`**, run it (no admin prompt required), and launch **AirDive** straight into the 3-step Win11 interactive onboarding wizard.
+- **Portable ZIP (No Install)**: Download **`AirDive-vX.Y.Z-Windows-x64-portable.zip`**, extract anywhere, and double-click **`AirDive.exe`**.
+
+Then pick your language and enter an API key for any supported provider.
 
 > **Note on Windows SmartScreen**: Official releases are built transparently by GitHub Actions without a commercial EV code-signing certificate. Verify `SHA256SUMS.txt` and click **More info → Run anyway**, or run directly from source below.
 

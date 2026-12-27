@@ -14,15 +14,15 @@
 
 <br/>
 
-<img src="app/assets/airdive_banner.png" alt="AirDive — 语音优先的 Windows 桌面视觉操控助手" width="840" />
+<img src="app/assets/airdive_demo.webp" alt="AirDive — 实时功能预览（语音桌面操控、右键框选细读、8 大视觉模型、流程图日志）" width="840" />
+
+<sub><i>实时预览：语音优先桌面操控 · 右键 1:1 框选重点细读 · 8 大视觉模型自带 Key · 可视化任务流程图日志</i></sub>
 
 </div>
 
 ---
 
 **AirDive** 是一款受 OpenAI Skydive 启发、100% 纯前台视觉操控的开源 Windows 桌面智能体。它像一团极简单色墨雾球静静悬浮在笔记本摄像头正下方，通过 DPI V2 全屏视觉感知 + 独立 UIA 子进程 + WinRT OCR 读懂任意软件界面，用本地 20ms CPU 语音随时听懂你的指令与中途打断，并以解耦 AI 光标和安全护栏替你精准完成桌面操作。
-
-> **演示视频位**：建议上传仓库后，在 GitHub 网页端直接将 30 秒 MP4 演示视频拖入本位置，即可自动生成高清原生播放器。
 
 ---
 
@@ -51,11 +51,14 @@
 
 ## 快速开始
 
-### 方式一：直接下载 Windows 便携 `.exe`（推荐普通用户，免装 Python）
+### 方式一：直接下载 Windows `.exe` 安装包或免安装便携版（推荐普通用户，免装 Python）
 
-1. 前往右侧 [**Releases 发布页**](https://github.com/tommycyz11-cloud/AirDive/releases) 下载 `AirDive-vX.Y.Z-Windows-x64-portable.zip`。
-2. 解压到任意文件夹，双击 **`AirDive.exe`** 启动。
-3. 跟随 3 步新手引导选择界面语言，填入任意一家模型的 API Key 即可开始使用。
+前往右侧 [**Releases 发布页**](https://github.com/tommycyz11-cloud/AirDive/releases) 任选其一：
+
+- **一键安装版（推荐）**：下载 **`AirDive-vX.Y.Z-Windows-x64-Setup.exe`**，双击一键安装（无需管理员权限，自动创建桌面快捷方式与开始菜单图标），安装后直接进入 3 屏交互式 Win11 新手引导。
+- **免安装便携版**：下载 **`AirDive-vX.Y.Z-Windows-x64-portable.zip`**，解压到任意文件夹后双击 **`AirDive.exe`** 即可运行。
+
+随后选择界面语言并填入任意一家支持模型的 API Key 即可开始使用。
 
 > **关于 Windows SmartScreen 提示**：本项目的 `.exe` 由 GitHub Actions 从公开源码全透明自动构建，因个人开源项目未购买商业 EV 代码签名证书，首次运行可能弹出“未知发布者”提示；可核对 `SHA256SUMS.txt` 后点击 **更多信息 → 仍要运行**，或直接使用下方方式二从 Python 源码运行。
 
