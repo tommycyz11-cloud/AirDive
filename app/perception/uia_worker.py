@@ -281,6 +281,92 @@ def _find_topmost_large_external_window() -> Tuple[int, str]:
     return 0, ""
 
 
+def find_taskbar_hwnd() -> int:
+    """定位 Windows 主屏任务栏 Shell_TrayWnd（仅当可见时返回）。"""
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+        user32.FindWindowW.restype = wintypes.HWND
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        tray = user32.FindWindowW("Shell_TrayWnd", None)
+        if tray and user32.IsWindowVisible(tray):
+            return int(tray)
+    except Exception:
+        pass
+    return 0
+
+
+def _is_taskbar_covered_by_fullscreen(target_hwnd: int, tray_hwnd: int) -> bool:
+    """判断当前前台窗口是否真正全屏遮住了任务栏（如全屏视频/游戏）；常规最大化窗口不会遮住任务栏。"""
+    if not target_hwnd or not tray_hwnd or target_hwnd == tray_hwnd:
+        return False
+    cls = _get_hwnd_class_name(target_hwnd)
+    if cls in ("progman", "workerw", "shell_traywnd", "shell_secondarytraywnd"):
+        return False
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        user32.GetWindowRect.restype = wintypes.BOOL
+        tr = wintypes.RECT()
+        wr = wintypes.RECT()
+        if not user32.GetWindowRect(wintypes.HWND(tray_hwnd), ctypes.byref(tr)):
+            return False
+        if not user32.GetWindowRect(wintypes.HWND(target_hwnd), ctypes.byref(wr)):
+            return False
+        # 任务栏高度过小（已自动隐藏）或前台窗口底边覆盖到任务栏下半部 -> 视为被全屏遮挡
+        tray_h = tr.bottom - tr.top
+        if tray_h < 16:
+            return True
+        if wr.left <= tr.left + 8 and wr.right >= tr.right - 8 and wr.bottom >= tr.bottom - 4 and wr.top <= 4:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+_TASKBAR_INTERACTIVE_TYPES = {
+    "Button",
+    "MenuItem",
+    "SplitButton",
+    "ToggleButton",
+    "ListItem",
+}
+_TASKBAR_NOISE_NAMES = {"任务栏", "taskbar", "运行中的应用程序", "running applications"}
+
+
+def _filter_taskbar_elements(raw_elems: List[UIAElement], max_icons: int = 22) -> List[UIAElement]:
+    """从 Shell_TrayWnd UIA 树中精选真实可点击的任务栏应用/开始/搜索图标，过滤容器与空白占位。"""
+    picked: List[UIAElement] = []
+    seen_rects: set[Tuple[int, int, int, int]] = set()
+    for e in raw_elems:
+        name = (e.name or "").strip()
+        if not name or name.lower() in _TASKBAR_NOISE_NAMES:
+            continue
+        if e.control_type not in _TASKBAR_INTERACTIVE_TYPES:
+            continue
+        w = e.rect[2] - e.rect[0]
+        h = e.rect[3] - e.rect[1]
+        if not (16 <= w <= 260 and 16 <= h <= 84):
+            continue
+        if e.rect in seen_rects:
+            continue
+        seen_rects.add(e.rect)
+        picked.append(
+            UIAElement(
+                name=name,
+                control_type="TaskbarButton",
+                rect=e.rect,
+                is_enabled=e.is_enabled,
+                is_password=False,
+                has_focus=e.has_focus,
+            )
+        )
+        if len(picked) >= max_icons:
+            break
+    return picked
+
+
 def _should_supplement_desktop_icons(hwnd: int, proc_name: str) -> bool:
     """前台处于桌面或任务栏时补扫桌面图标层；若自家光球暂处前台但背后正开着全屏/大应用（如画图），绝不叠加桌面红框！"""
     cls = _get_hwnd_class_name(hwnd)
@@ -756,6 +842,24 @@ def _run_worker_main() -> int:
                                     elems = extra + elems
                             except Exception:
                                 pass
+
+                    # v3.18.1 顺手毫秒级补扫 Windows 任务栏图标（Shell_TrayWnd），
+                    # 让微信 / Chrome / Edge / 资源管理器等任务栏按钮永远带真实 [编号]Taskbar:名称，彻底杜绝盲猜坐标点错旁边图标！
+                    tray_hwnd = find_taskbar_hwnd()
+                    if tray_hwnd and not _is_taskbar_covered_by_fullscreen(target_hwnd, tray_hwnd):
+                        try:
+                            raw_tb = (
+                                elems
+                                if tray_hwnd == target_hwnd
+                                else scanner.scan_hwnd(tray_hwnd, max_depth=9, max_nodes=120)
+                            )
+                            tb_icons = _filter_taskbar_elements(raw_tb, max_icons=22)
+                            if tb_icons:
+                                seen_rects = {e.rect for e in elems}
+                                extra_tb = [e for e in tb_icons if e.rect not in seen_rects]
+                                elems = elems + extra_tb
+                        except Exception:
+                            pass
 
                     elapsed_ms = (time.perf_counter() - t0) * 1000.0
                     emit(

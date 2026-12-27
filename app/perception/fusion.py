@@ -73,6 +73,7 @@ class UnifiedElement:
             return f"[{self.id}]{short_name}{loc}{fstr}"
         short_ct = {
             "Button": "Btn",
+            "TaskbarButton": "Taskbar",
             "Edit": "Edt",
             "MenuItem": "Menu",
             "TabItem": "Tab",
@@ -133,6 +134,7 @@ def _is_valid_rect(r: Rect) -> bool:
 
 _INTERACTIVE_UIA_TYPES = {
     "Button",
+    "TaskbarButton",
     "Edit",
     "MenuItem",
     "TabItem",
@@ -244,10 +246,17 @@ def fuse_elements(
                 )
             )
 
-    # 3. 若超出上限，先精选高价值元素（UIA 交互控件与前景窗口内元素优先，绝不按面积淘汰桌面小图标）再统一排序编号
+    # 3. 若超出上限，先精选高价值元素（UIA 交互控件与前景窗口内元素优先，同时为任务栏应用图标预留配额，绝不淘汰任务栏按钮）
     if max_elements > 0 and len(merged_items) > max_elements:
         pr = priority_rect
         has_pr = pr is not None and (pr[2] - pr[0]) > 40 and (pr[3] - pr[1]) > 40
+
+        tb_items = [it for it in merged_items if it.control_type == "TaskbarButton"]
+        non_tb_items = [it for it in merged_items if it.control_type != "TaskbarButton"]
+        tb_quota = min(len(tb_items), max(8, min(16, max_elements // 3)))
+        tb_items.sort(key=lambda e: (e.rect[0], e.rect[1]))
+        kept_tb = tb_items[:tb_quota]
+        rem_slots = max(0, max_elements - len(kept_tb))
 
         def _item_priority(item: UnifiedElement) -> Tuple[int, int, int, int, int]:
             in_fg = 0
@@ -260,8 +269,8 @@ def fuse_elements(
             # 按优先级倒序选 Top-N，同级保持从上到下阅读顺序
             return (-in_fg, -is_uia, -has_name, item.rect[1], item.rect[0])
 
-        merged_items.sort(key=_item_priority)
-        merged_items = merged_items[:max_elements]
+        non_tb_items.sort(key=_item_priority)
+        merged_items = non_tb_items[:rem_slots] + kept_tb
 
     # 4. 按视觉阅读顺序（从上到下、从左到右）稳定排序并分配 1-based 编号
     merged_items.sort(key=lambda e: (e.rect[1], e.rect[0], e.rect[3], e.rect[2]))

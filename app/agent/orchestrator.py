@@ -1104,7 +1104,7 @@ class AgentOrchestrator:
                 # 先判断画图模式：画图工具栏含工具+画笔+形状+双排色板，放宽至 Top 75 确保橡皮擦/画笔/全部色块均有精准红色 UIA 编号！
                 in_drawing_mode = _is_drawing_context(user_goal, before_snap.fg_process, before_snap.fg_title)
                 fg_is_desktop = (before_snap.fg_title or "").strip().lower() in ("program manager", "")
-                fuse_max_el = 75 if in_drawing_mode else 45
+                fuse_max_el = 75 if in_drawing_mode else 58
                 fused = fuse_elements(
                     uia_res.elements,
                     ocr_lines,
@@ -1223,7 +1223,7 @@ class AgentOrchestrator:
                     else ""
                 )
                 win_ctx = f"[{before_snap.fg_process}] {before_snap.fg_title}{rect_hint}"
-                el_limit = 75 if in_drawing_mode else 45
+                el_limit = 75 if in_drawing_mode else 58
                 ban_prompt_suffix = ""
                 if active_ban_pts:
                     ban_coords_str = ", ".join(

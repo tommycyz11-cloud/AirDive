@@ -224,11 +224,54 @@ def test_winrt_ocr_live() -> None:
     print("  WinRT OCR live check: PASS")
 
 
+def test_taskbar_icon_numbering() -> None:
+    print("\n=== [e] 任务栏图标 UIA 编号识别与配额保留 ===")
+    from app.perception.uia_worker import _filter_taskbar_elements
+
+    raw_tb = [
+        UIAElement(name="任务栏", control_type="Pane", rect=(0, 1140, 1920, 1200), is_enabled=True, is_password=False, has_focus=False),
+        UIAElement(name="", control_type="Button", rect=(100, 1150, 140, 1190), is_enabled=True, is_password=False, has_focus=False),
+        UIAElement(name="微信", control_type="Button", rect=(980, 1148, 1024, 1192), is_enabled=True, is_password=False, has_focus=False),
+        UIAElement(name="Google Chrome", control_type="Button", rect=(1032, 1148, 1076, 1192), is_enabled=True, is_password=False, has_focus=False),
+        UIAElement(name="华为应用市场", control_type="Button", rect=(840, 1148, 884, 1192), is_enabled=True, is_password=False, has_focus=False),
+    ]
+    tb_filtered = _filter_taskbar_elements(raw_tb)
+    assert len(tb_filtered) == 3
+    assert all(e.control_type == "TaskbarButton" for e in tb_filtered)
+
+    # 即使前景窗口内有 65 个元素，任务栏应用图标仍必须被保留并带 Taskbar 标签！
+    fg_elems = [
+        UIAElement(
+            name=f"按钮{i}",
+            control_type="Button",
+            rect=(50 + (i % 10) * 80, 80 + (i // 10) * 60, 110 + (i % 10) * 80, 120 + (i // 10) * 60),
+            is_enabled=True,
+            is_password=False,
+            has_focus=False,
+        )
+        for i in range(65)
+    ]
+    fused = fuse_elements(
+        fg_elems + tb_filtered,
+        [],
+        max_elements=58,
+        priority_rect=(0, 0, 1920, 1130),
+    )
+    assert len(fused) == 58
+    tb_names = {e.name for e in fused if e.control_type == "TaskbarButton"}
+    assert {"微信", "Google Chrome", "华为应用市场"} <= tb_names, f"Taskbar icons evicted: {tb_names}"
+    wx = next(e for e in fused if e.name == "微信")
+    prompt_ln = wx.to_prompt_line(screen_rect=(0, 0, 1920, 1200))
+    assert "Taskbar:微信@" in prompt_ln, f"Unexpected prompt line: {prompt_ln}"
+    print(f"  Taskbar icon numbering & quota check ({prompt_ln}): PASS")
+
+
 def main() -> int:
     test_cjk_postprocessing()
     test_fusion_and_coarse_to_fine()
     test_uia_worker_and_circuit_breaker()
     test_winrt_ocr_live()
+    test_taskbar_icon_numbering()
     print("\nALL DAY 3 PERCEPTION CHECKS PASSED!")
     return 0
 
