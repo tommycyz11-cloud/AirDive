@@ -1859,10 +1859,25 @@ def test_trace_and_settings_ui() -> None:
         real_ctrl._settings_dlg._macos_trans_ov = None
     real_ctrl._cleanup()
 
-    from app.execution.win32_input import release_all_modifiers
+    from app.execution.win32_input import _catmull_rom_resample, release_all_modifiers
+
+    # v3.18 锐角保真校验：正方形/三角形 90°/120° 顶点绝不被 Catmull-Rom 甩成圆角飘逸曲线，而平缓圆弧仍保持丝滑曲线
+    sq_pts = _catmull_rom_resample([(100, 100), (300, 100), (300, 300), (100, 300), (100, 100)], px_per_step=10.0)
+    assert all(
+        (x in (100, 300) and 100 <= y <= 300) or (y in (100, 300) and 100 <= x <= 300)
+        for x, y in sq_pts
+    ), f"Square edges bowed by spline! Sample: {sq_pts[:12]}"
+    tri_pts = _catmull_rom_resample([(200, 400), (300, 200), (400, 400), (200, 400)], px_per_step=10.0)
+    assert (200, 400) in tri_pts and (300, 200) in tri_pts and (400, 400) in tri_pts
+    # 底边 (400,400)->(200,400) 所有点 y 必须严格为 400，绝不下弯成饭团！
+    idx_br = tri_pts.index((400, 400))
+    assert all(y == 400 for _, y in tri_pts[idx_br:]), f"Triangle base bowed! {tri_pts[idx_br:]}"
+    # 平缓曲线仍保持平滑插值
+    arc_pts = _catmull_rom_resample([(100, 200), (160, 175), (220, 170), (280, 175), (340, 200)], px_per_step=10.0)
+    assert len(arc_pts) >= 18
 
     release_all_modifiers()
-    print(f"[4] Trace logger, v3.13 LiquidGlass/AnimatedIcons/BusyGray/TrashDrop/PrewarmSettings({open_ms:.1f}ms): PASS")
+    print(f"[4] Trace logger, v3.13 LiquidGlass/AnimatedIcons/BusyGray/TrashDrop/PrewarmSettings({open_ms:.1f}ms) + v3.18 SharpCorners: PASS")
 
 
 def main() -> int:

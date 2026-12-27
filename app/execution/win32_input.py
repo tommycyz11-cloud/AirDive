@@ -930,28 +930,36 @@ def drag(
     return ActionResult(True, "DISPATCHED", actual_pos=(int(x2), int(y2)))
 
 
-def _catmull_rom_resample(
-    pts: Sequence[Tuple[int, int]],
+def _resample_linear_segment(
+    p1: Tuple[int, int],
+    p2: Tuple[int, int],
+    px_per_step: float,
+) -> list[Tuple[int, int]]:
+    dist = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+    n = max(2, min(64, int(round(dist / max(3.0, px_per_step)))))
+    out: list[Tuple[int, int]] = []
+    for i in range(1, n + 1):
+        pt = (
+            int(round(p1[0] + (p2[0] - p1[0]) * (i / float(n)))),
+            int(round(p1[1] + (p2[1] - p1[1]) * (i / float(n)))),
+        )
+        if not out or pt != out[-1]:
+            out.append(pt)
+    return out
+
+
+def _catmull_rom_smooth_chain(
+    chain: Sequence[Tuple[int, int]],
     *,
     px_per_step: float = 7.0,
 ) -> list[Tuple[int, int]]:
-    """将稀疏控制点做 Catmull-Rom 样条平滑插值，把 3~10 个点变成丝滑自然的手绘曲线笔画。"""
-    clean: list[Tuple[int, int]] = []
-    for x, y in pts:
-        ix, iy = int(round(x)), int(round(y))
-        if not clean or math.hypot(ix - clean[-1][0], iy - clean[-1][1]) >= 1.5:
-            clean.append((ix, iy))
-    if len(clean) <= 1:
-        return clean
-    if len(clean) == 2:
-        (x0, y0), (x1, y1) = clean
-        dist = math.hypot(x1 - x0, y1 - y0)
-        n = max(3, min(48, int(round(dist / max(3.0, px_per_step)))))
-        return [(round(x0 + (x1 - x0) * (i / n)), round(y0 + (y1 - y0) * (i / n))) for i in range(n + 1)]
+    if len(chain) <= 1:
+        return list(chain)
+    if len(chain) == 2:
+        return [chain[0]] + _resample_linear_segment(chain[0], chain[1], px_per_step)
 
-    # 端点镜像延拓保证首尾切线自然流畅
-    ext = [clean[0]] + clean + [clean[-1]]
-    out: list[Tuple[int, int]] = [clean[0]]
+    ext = [chain[0]] + list(chain) + [chain[-1]]
+    out: list[Tuple[int, int]] = [chain[0]]
     for i in range(1, len(ext) - 2):
         p0, p1, p2, p3 = ext[i - 1], ext[i], ext[i + 1], ext[i + 2]
         seg_dist = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
@@ -973,6 +981,54 @@ def _catmull_rom_resample(
                 + (-p0[1] + 3.0 * p1[1] - 3.0 * p2[1] + p3[1]) * t3
             )
             pt = (int(round(cx)), int(round(cy)))
+            if pt != out[-1]:
+                out.append(pt)
+    if out[-1] != chain[-1]:
+        out.append(chain[-1])
+    return out
+
+
+def _catmull_rom_resample(
+    pts: Sequence[Tuple[int, int]],
+    *,
+    px_per_step: float = 7.0,
+    corner_angle_deg: float = 40.0,
+) -> list[Tuple[int, int]]:
+    """v3.18 锐角保真 + 样条自适应重采样：
+    - 凡相邻两段折角 >= corner_angle_deg（如正方形 90°、三角形 60°/120°、屋顶/五角星尖角），自动判定为硬拐角并分段；
+    - 两硬拐角之间的 2 点直边采用 100% 尺规直线插值，彻底根治 Catmull-Rom 过冲把正方形/三角形画成“飘逸圆角肥皂/饭团”的缺陷；
+    - 连续平缓弯曲的多点弧线（折角 < 40°，如正圆、车顶弧线、水墨虾身）仍保持丝滑 Catmull-Rom 样条曲线。
+    """
+    clean: list[Tuple[int, int]] = []
+    for x, y in pts:
+        ix, iy = int(round(x)), int(round(y))
+        if not clean or math.hypot(ix - clean[-1][0], iy - clean[-1][1]) >= 1.5:
+            clean.append((ix, iy))
+    if len(clean) <= 1:
+        return clean
+    if len(clean) == 2:
+        return [clean[0]] + _resample_linear_segment(clean[0], clean[1], px_per_step)
+
+    cos_thresh = math.cos(math.radians(max(5.0, min(175.0, corner_angle_deg))))
+    split_indices: list[int] = [0]
+    for i in range(1, len(clean) - 1):
+        v1x = clean[i][0] - clean[i - 1][0]
+        v1y = clean[i][1] - clean[i - 1][1]
+        v2x = clean[i + 1][0] - clean[i][0]
+        v2y = clean[i + 1][1] - clean[i][1]
+        n1 = math.hypot(v1x, v1y)
+        n2 = math.hypot(v2x, v2y)
+        if n1 < 1e-6 or n2 < 1e-6:
+            continue
+        cos_theta = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (n1 * n2)))
+        if cos_theta <= cos_thresh:
+            split_indices.append(i)
+    split_indices.append(len(clean) - 1)
+
+    out: list[Tuple[int, int]] = [clean[0]]
+    for a, b in zip(split_indices[:-1], split_indices[1:]):
+        sub_pts = _catmull_rom_smooth_chain(clean[a : b + 1], px_per_step=px_per_step)
+        for pt in sub_pts[1:]:
             if pt != out[-1]:
                 out.append(pt)
     if out[-1] != clean[-1]:
